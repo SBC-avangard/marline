@@ -47,6 +47,7 @@ impl SBCHash for AronovichHash {
     fn new_with_u32(hash: u32) -> Self {
         AronovichHash { hash }
     }
+
     fn next_hash(&self) -> Self {
         AronovichHash { hash: self.hash.saturating_add(1) }
     }
@@ -69,6 +70,9 @@ impl SBCHasher for AronovichHasher {
     type Hash = AronovichHash;
 
     fn calculate_hash(&self, chunk_data: &[u8]) -> AronovichHash {
+        if chunk_data.is_empty() {
+            return AronovichHash::new_with_u32(0);
+        }
         let mut byte_value_byte_frequency = HashMap::new();
         let mut pair_value_pair_frequency = HashMap::new();
         let mut last_byte = chunk_data[0];

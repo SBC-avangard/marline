@@ -568,12 +568,12 @@ impl<'a> FastCDC<'a> {
         level: Normalization,
         seed: u64,
     ) -> Self {
-        debug_assert!(min_size >= MINIMUM_MIN);
-        debug_assert!(min_size <= MINIMUM_MAX);
-        debug_assert!(avg_size >= AVERAGE_MIN);
-        debug_assert!(avg_size <= AVERAGE_MAX);
-        debug_assert!(max_size >= MAXIMUM_MIN);
-        debug_assert!(max_size <= MAXIMUM_MAX);
+        assert!(min_size >= MINIMUM_MIN);
+        assert!(min_size <= MINIMUM_MAX);
+        assert!(avg_size >= AVERAGE_MIN);
+        assert!(avg_size <= AVERAGE_MAX);
+        assert!(max_size >= MAXIMUM_MIN);
+        assert!(max_size <= MAXIMUM_MAX);
         let bits = logarithm2(avg_size);
         let normalization = level.bits();
         let mask_s = MASKS[(bits + normalization) as usize];
