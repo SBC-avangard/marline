@@ -21,6 +21,9 @@ where
     /// Removes the key from the feature's posting list.
     fn remove_posting(&self, feature: F, key: &K) -> Result<(), IndexError>;
 
+    /// Returns the number of distinct features stored for `key` (0 if absent).
+    fn num_features(&self, key: &K) -> usize;
+
     /// Returns the number of distinct indexed features.
     fn len_postings(&self) -> Result<usize, IndexError>;
 

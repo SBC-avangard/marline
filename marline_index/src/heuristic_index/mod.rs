@@ -79,8 +79,12 @@ where
     ) -> Result<HashMap<K, usize>, IndexError> {
         let n = query.len();
         let mut features: Vec<(S::Feature, usize)> = Vec::with_capacity(n);
+        let mut seen: std::collections::HashSet<S::Feature> = std::collections::HashSet::new();
 
         for feature in query.iter() {
+            if !seen.insert(feature) {
+                continue;
+            }
             let df = self.store.posting_list(feature)?.len();
             if let Some(max_df) = config.max_df {
                 if df > max_df {
@@ -179,7 +183,9 @@ where
         let mut scored: Vec<(K, f64)> = candidates
             .into_iter()
             .map(|(key, overlap)| {
-                let score = SimilarityScore::new_from_two(overlap, n, n);
+                let query_len = query.distinct_len();
+                let doc_len = self.store.num_features(&key);
+                let score = SimilarityScore::new_from_two(overlap, query_len, doc_len);
                 (key, score.jaccard())
             })
             .collect();

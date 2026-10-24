@@ -42,7 +42,11 @@ where
             .iter()
             .map(|(key, sketch)| {
                 let overlap = query.intersection_size(sketch);
-                let score = SimilarityScore::new_from_two(overlap, query.len(), sketch.len());
+                let score = SimilarityScore::new_from_two(
+                    overlap,
+                    query.distinct_len(),
+                    sketch.distinct_len(),
+                );
                 (key.clone(), score.jaccard())
             })
             .collect();

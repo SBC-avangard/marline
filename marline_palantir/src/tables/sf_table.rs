@@ -26,6 +26,9 @@ where
     fn remove_posting(&self, feature: F, key: &K) -> Result<(), IndexError> {
         self.0.remove_posting(feature, key)
     }
+    fn num_features(&self, key: &K) -> usize {
+        self.0.num_features(key)
+    }
     fn len_postings(&self) -> Result<usize, IndexError> {
         self.0.len_postings()
     }

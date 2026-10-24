@@ -76,6 +76,10 @@ where
         Ok(())
     }
 
+    fn num_features(&self, key: &K) -> usize {
+        self.entries.read().expect("entries lock poisoned").get(key).map_or(0, Vec::len)
+    }
+
     fn len_postings(&self) -> Result<usize, IndexError> {
         Ok(self.postings_read().len())
     }
@@ -94,7 +98,13 @@ where
     S: crate::sketch::Sketch<Feature = F>,
 {
     fn insert_entry(&self, key: K, sketch: S) -> Result<(), IndexError> {
-        let features: Vec<_> = sketch.iter().collect();
+        let mut features: Vec<F> = Vec::new();
+        let mut seen: std::collections::HashSet<F> = std::collections::HashSet::new();
+        for feature in sketch.iter() {
+            if seen.insert(feature) {
+                features.push(feature);
+            }
+        }
         if !self.store_entry_features(key.clone(), features.clone()) {
             return Ok(());
         }

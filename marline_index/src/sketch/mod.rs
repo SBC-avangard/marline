@@ -27,6 +27,9 @@ pub trait Sketch: Eq + Hash + Clone + Send + Sync + 'static {
     /// Returns the number of elements in the sketch.
     fn len(&self) -> usize;
 
+    /// Returns the number of distinct feature values in the sketch.
+    fn distinct_len(&self) -> usize;
+
     /// Returns `true` if the sketch is empty.
     fn is_empty(&self) -> bool;
 
@@ -95,6 +98,18 @@ where
         N
     }
 
+    fn distinct_len(&self) -> usize {
+        let mut count = 0;
+        let mut prev: Option<F> = None;
+        for &value in &self.items {
+            if prev != Some(value) {
+                count += 1;
+                prev = Some(value);
+            }
+        }
+        count
+    }
+
     fn is_empty(&self) -> bool {
         N == 0
     }
@@ -118,8 +133,13 @@ where
                 std::cmp::Ordering::Greater => right += 1,
                 std::cmp::Ordering::Equal => {
                     intersection += 1;
-                    left += 1;
-                    right += 1;
+                    let value = self.items[left];
+                    while left < N && self.items[left] == value {
+                        left += 1;
+                    }
+                    while right < N && other.items[right] == value {
+                        right += 1;
+                    }
                 }
             }
         }
