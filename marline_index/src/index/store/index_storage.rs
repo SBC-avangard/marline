@@ -4,43 +4,40 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// In-memory posting-list storage backed by `RwLock`-protected maps.
+/// In-memory posting-list storage with atomic entry updates.
 pub struct IndexStorage<K, F> {
-    postings: RwLock<HashMap<F, HashSet<K>>>,
-    entries: RwLock<HashMap<K, Vec<F>>>,
+    state: RwLock<IndexState<K, F>>,
+}
+
+struct IndexState<K, F> {
+    postings: HashMap<F, HashSet<K>>,
+    entries: HashMap<K, Vec<F>>,
 }
 
 impl<K, F> IndexStorage<K, F> {
     pub fn new() -> Self {
-        Self { postings: RwLock::new(HashMap::new()), entries: RwLock::new(HashMap::new()) }
-    }
-
-    fn postings_read(&self) -> RwLockReadGuard<'_, HashMap<F, HashSet<K>>> {
-        self.postings.read().expect("postings lock poisoned")
-    }
-
-    fn postings_write(&self) -> RwLockWriteGuard<'_, HashMap<F, HashSet<K>>> {
-        self.postings.write().expect("postings lock poisoned")
-    }
-
-    fn store_entry_features(&self, key: K, features: Vec<F>) -> bool
-    where
-        K: Eq + Hash,
-    {
-        match self.entries.write().expect("entries lock poisoned").entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(features);
-                true
-            }
-            Entry::Occupied(_) => false,
+        Self {
+            state: RwLock::new(IndexState { postings: HashMap::new(), entries: HashMap::new() }),
         }
     }
 
-    fn take_entry_features(&self, key: &K) -> Option<Vec<F>>
-    where
-        K: Eq + Hash,
-    {
-        self.entries.write().expect("entries lock poisoned").remove(key)
+    fn read(&self) -> RwLockReadGuard<'_, IndexState<K, F>> {
+        self.state.read().expect("index lock poisoned")
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, IndexState<K, F>> {
+        self.state.write().expect("index lock poisoned")
+    }
+}
+
+impl<K: Eq + Hash, F: Eq + Hash> IndexState<K, F> {
+    fn remove_posting(&mut self, feature: F, key: &K) {
+        if let Entry::Occupied(mut posting) = self.postings.entry(feature) {
+            posting.get_mut().remove(key);
+            if posting.get().is_empty() {
+                posting.remove();
+            }
+        }
     }
 }
 
@@ -56,37 +53,42 @@ where
     F: Copy + Eq + Hash + Send + Sync,
 {
     fn posting_list(&self, feature: F) -> Result<Vec<K>, IndexError> {
-        let postings = self.postings_read();
-        Ok(postings.get(&feature).map(|keys| keys.iter().cloned().collect()).unwrap_or_default())
+        let state = self.read();
+        Ok(state
+            .postings
+            .get(&feature)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default())
     }
 
     fn insert_posting(&self, feature: F, key: K) -> Result<(), IndexError> {
-        self.postings_write().entry(feature).or_default().insert(key);
+        self.write().postings.entry(feature).or_default().insert(key);
         Ok(())
     }
 
     fn remove_posting(&self, feature: F, key: &K) -> Result<(), IndexError> {
-        let mut postings = self.postings_write();
-        if let Some(keys) = postings.get_mut(&feature) {
-            keys.remove(key);
-            if keys.is_empty() {
-                postings.remove(&feature);
-            }
-        }
+        self.write().remove_posting(feature, key);
         Ok(())
     }
 
     fn num_features(&self, key: &K) -> usize {
-        self.entries.read().expect("entries lock poisoned").get(key).map_or(0, Vec::len)
+        self.read().entries.get(key).map_or(0, Vec::len)
+    }
+
+    fn matching_features(&self, key: &K, query: &HashSet<F>) -> Result<(usize, usize), IndexError> {
+        Ok(self.read().entries.get(key).map_or((0, 0), |features| {
+            (features.iter().filter(|feature| query.contains(feature)).count(), features.len())
+        }))
     }
 
     fn len_postings(&self) -> Result<usize, IndexError> {
-        Ok(self.postings_read().len())
+        Ok(self.read().postings.len())
     }
 
     fn clear_postings(&self) -> Result<(), IndexError> {
-        self.postings_write().clear();
-        self.entries.write().expect("entries lock poisoned").clear();
+        let mut state = self.write();
+        state.postings.clear();
+        state.entries.clear();
         Ok(())
     }
 }
@@ -105,19 +107,22 @@ where
                 features.push(feature);
             }
         }
-        if !self.store_entry_features(key.clone(), features.clone()) {
-            return Ok(());
-        }
-        for feature in features {
-            self.insert_posting(feature, key.clone())?;
+        let mut state = self.write();
+        let IndexState { entries, postings } = &mut *state;
+        if let Entry::Vacant(entry) = entries.entry(key.clone()) {
+            for &feature in &features {
+                postings.entry(feature).or_default().insert(key.clone());
+            }
+            entry.insert(features);
         }
         Ok(())
     }
 
     fn remove_entry(&self, key: &K) -> Result<(), IndexError> {
-        if let Some(features) = self.take_entry_features(key) {
+        let mut state = self.write();
+        if let Some(features) = state.entries.remove(key) {
             for feature in features {
-                self.remove_posting(feature, key)?;
+                state.remove_posting(feature, key);
             }
         }
         Ok(())
@@ -131,8 +136,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::store::Store;
+    use crate::sketch::U32Sketch;
+    use std::sync::Barrier;
 
     type Mock = IndexStorage<u64, u32>;
+
+    #[test]
+    fn test_parallel_insert_and_remove_keep_postings_consistent() {
+        let storage = Mock::new();
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for key in 0..256 {
+                    storage.insert_entry(key, U32Sketch::new([1, 2, 3])).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                start.wait();
+                for key in 0..256 {
+                    <Mock as Store<u64, U32Sketch<3>>>::remove_entry(&storage, &key).unwrap();
+                }
+            });
+        });
+
+        for key in 0..256 {
+            let has_entry = storage.num_features(&key) == 3;
+            for feature in [1, 2, 3] {
+                assert_eq!(storage.posting_list(feature).unwrap().contains(&key), has_entry);
+            }
+            <Mock as Store<u64, U32Sketch<3>>>::remove_entry(&storage, &key).unwrap();
+        }
+        assert_eq!(storage.len_postings().unwrap(), 0);
+    }
 
     #[test]
     fn insert_posting_is_idempotent() {
@@ -171,19 +208,21 @@ mod tests {
     #[test]
     fn entry_features_are_used_for_key_only_removal() {
         let store = Mock::new();
-        assert!(store.store_entry_features(42, vec![100, 200]));
-        store.insert_posting(100, 42).unwrap();
-        store.insert_posting(200, 42).unwrap();
+        store.insert_entry(42, U32Sketch::new([100, 200])).unwrap();
+        <Mock as Store<u64, U32Sketch<2>>>::remove_entry(&store, &42).unwrap();
 
-        assert_eq!(store.take_entry_features(&42), Some(vec![100, 200]));
-        assert_eq!(store.take_entry_features(&42), None);
+        assert!(store.posting_list(100).unwrap().is_empty());
+        assert!(store.posting_list(200).unwrap().is_empty());
+        assert_eq!(store.num_features(&42), 0);
     }
 
     #[test]
     fn duplicate_entry_key_is_ignored() {
         let store = Mock::new();
-        assert!(store.store_entry_features(42, vec![100]));
-        assert!(!store.store_entry_features(42, vec![200]));
+        store.insert_entry(42, U32Sketch::new([100])).unwrap();
+        store.insert_entry(42, U32Sketch::new([200])).unwrap();
+        assert_eq!(store.posting_list(100).unwrap(), vec![42]);
+        assert!(store.posting_list(200).unwrap().is_empty());
     }
 
     #[test]

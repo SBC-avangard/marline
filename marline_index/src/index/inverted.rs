@@ -1,7 +1,7 @@
 use crate::index::store::Store;
 use crate::index::{IndexError, SketchIndexApi};
 use crate::sketch::{SimilarityScore, Sketch};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::Hash;
 use std::marker::PhantomData;
 
@@ -58,26 +58,20 @@ where
             return Ok(Vec::new());
         }
 
-        let query_len = query.distinct_len();
-        let mut seen: std::collections::HashSet<S::Feature> = std::collections::HashSet::new();
-        let mut candidates: HashMap<K, usize> = HashMap::new();
-        for feature in query.iter() {
-            if !seen.insert(feature) {
-                continue;
-            }
-            for key in self.store.posting_list(feature)? {
-                *candidates.entry(key).or_default() += 1;
-            }
+        let query: HashSet<_> = query.iter().collect();
+        let mut candidates = HashSet::new();
+        for &feature in &query {
+            candidates.extend(self.store.posting_list(feature)?);
         }
 
-        let mut scored: Vec<(K, f64)> = candidates
-            .into_iter()
-            .map(|(key, overlap)| {
-                let doc_len = self.store.num_features(&key);
-                let score = SimilarityScore::new_from_two(overlap, query_len, doc_len);
-                (key, score.jaccard())
-            })
-            .collect();
+        let mut scored = Vec::with_capacity(candidates.len());
+        for key in candidates {
+            let (overlap, doc_len) = self.store.matching_features(&key, &query)?;
+            if overlap > 0 {
+                let score = SimilarityScore::new_from_two(overlap, query.len(), doc_len);
+                scored.push((key, score.jaccard()));
+            }
+        }
 
         scored.sort_by(|left, right| {
             right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal)

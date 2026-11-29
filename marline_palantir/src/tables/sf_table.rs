@@ -29,6 +29,14 @@ where
     fn num_features(&self, key: &K) -> usize {
         self.0.num_features(key)
     }
+    fn matching_features(
+        &self,
+        key: &K,
+        query: &std::collections::HashSet<F>,
+    ) -> Result<(usize, usize), IndexError> {
+        self.0.matching_features(key, query)
+    }
+
     fn len_postings(&self) -> Result<usize, IndexError> {
         self.0.len_postings()
     }

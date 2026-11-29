@@ -5,12 +5,13 @@
 /// Default values preserve the original exhaustive overlap-count behaviour.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchConfig {
-    /// Drop candidates whose Jaccard score cannot reach this threshold.
+    /// Drop candidates whose full Jaccard score is below this threshold.
     ///
     /// `None` disables threshold pruning.
     pub min_jaccard: Option<f64>,
 
-    /// Skip query features whose posting-list length exceeds this value.
+    /// Skip frequent features when gathering candidates if a rarer feature has matches.
+    /// When all nonempty posting lists are frequent, probe them all.
     ///
     /// `None` probes every query feature.
     pub max_df: Option<usize>,

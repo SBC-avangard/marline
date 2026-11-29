@@ -32,6 +32,13 @@ impl<K: Clone + Eq + Hash + Send + Sync> MetricsMap<K> {
         Self { data: RwLock::new(HashMap::new()) }
     }
 
+    /// Increments a single metric, saturating at the maximum value.
+    pub(crate) fn increment(&self, key: &K) {
+        let mut data = self.data.write().unwrap();
+        let metric = data.entry(key.clone()).or_default();
+        *metric = metric.saturating_add(1);
+    }
+
     /// Applies `update_fn` to every metric, then removes entries where `cleanup_fn` returns `true`.
     ///
     /// This is a convenience method for garbage-collecting stale entries

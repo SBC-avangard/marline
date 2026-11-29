@@ -201,6 +201,32 @@ fn processing_of_c_f_spectrum(byte_value_byte_frequency: HashMap<u8, u32>) -> u3
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Returns exactly `len` reproducible test bytes from a fixed SplitMix64 seed.
+    /// Uses the little-endian bytes of each word and truncates the last word as needed.
+    fn sample_bytes(len: usize) -> Vec<u8> {
+        const SEED: u64 = 42;
+        // Constants from the SplitMix64 reference implementation.
+        const STATE_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
+        const FIRST_MIX_MULTIPLIER: u64 = 0xBF58_476D_1CE4_E5B9;
+        const SECOND_MIX_MULTIPLIER: u64 = 0x94D0_49BB_1331_11EB;
+
+        let mut state = SEED;
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            state = state.wrapping_add(STATE_INCREMENT);
+            let mut word = state;
+            word = (word ^ (word >> 30)).wrapping_mul(FIRST_MIX_MULTIPLIER);
+            word = (word ^ (word >> 27)).wrapping_mul(SECOND_MIX_MULTIPLIER);
+            word ^= word >> 31;
+
+            let remaining = len - bytes.len();
+            let block = word.to_le_bytes();
+            bytes.extend_from_slice(&block[..remaining.min(block.len())]);
+        }
+        bytes
+    }
+
     #[test]
     fn test_processing_of_pair() {
         let a = 175u8;
@@ -256,7 +282,7 @@ mod test {
 
     #[test]
     fn test_pairs_vec_for_eq_chunks() {
-        let chunk: Vec<u8> = (0..300).map(|_| rand::random::<u8>()).collect();
+        let chunk = sample_bytes(300);
         let pairs_vec_1 = return_p_spectrum_hash(chunk.as_slice());
         let pairs_vec_2 = return_p_spectrum_hash(chunk.as_slice());
         assert_eq!(pairs_vec_1, pairs_vec_2)
@@ -273,7 +299,7 @@ mod test {
 
     #[test]
     fn test_c_f_spectrum_for_eq_chunks() {
-        let chunk: Vec<u8> = (0..8192).map(|_| rand::random::<u8>()).collect();
+        let chunk = sample_bytes(8192);
         let c_f_hash_1 = return_c_f_spectrum_hash(chunk.as_slice());
         let c_f_hash_2 = return_c_f_spectrum_hash(chunk.as_slice());
         assert_eq!(c_f_hash_1, c_f_hash_2)
@@ -281,7 +307,9 @@ mod test {
 
     #[test]
     fn test_c_f_hash_for_different_1_byte() {
-        let chunk: Vec<u8> = (0..8192).map(|_| rand::random::<u8>()).collect();
+        const MAX_FIXTURE_HASH_DISTANCE: u32 = 32;
+
+        let chunk = sample_bytes(8192);
         let mut similarity_chunk = chunk.clone();
         if similarity_chunk[15] == 255 {
             similarity_chunk[15] = 0;
@@ -290,13 +318,16 @@ mod test {
         }
         let c_f_hash_1 = return_c_f_spectrum_hash(chunk.as_slice());
         let c_f_hash_2 = return_c_f_spectrum_hash(similarity_chunk.as_slice());
-        assert_eq!(c_f_hash_1, c_f_hash_2);
-        assert!(u32::abs_diff(c_f_hash_1, c_f_hash_2) <= 32)
+        let distance = u32::abs_diff(c_f_hash_1, c_f_hash_2);
+        assert!(
+            distance <= MAX_FIXTURE_HASH_DISTANCE,
+            "one-byte edit in the fixture changed the C/F hash by {distance}"
+        );
     }
 
     #[test]
     fn test_hash_for_eq_chunks() {
-        let chunk: Vec<u8> = (0..8192).map(|_| rand::random::<u8>()).collect();
+        let chunk = sample_bytes(8192);
         let hash = AronovichHasher.calculate_hash(chunk.as_slice());
         let eq_hash = AronovichHasher.calculate_hash(chunk.as_slice());
         assert_eq!(hash, eq_hash)

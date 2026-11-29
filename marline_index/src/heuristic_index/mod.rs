@@ -4,7 +4,7 @@ use crate::index::metrics::{Metric, MetricStorage, MetricsMap};
 use crate::index::store::Store;
 use crate::index::{IndexError, SketchIndexApi};
 use crate::sketch::{SimilarityScore, Sketch};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::RwLock;
@@ -74,38 +74,28 @@ where
 
     fn gather_candidates(
         &self,
-        query: &S,
+        query: &HashSet<S::Feature>,
         config: &SearchConfig,
-    ) -> Result<HashMap<K, usize>, IndexError> {
-        let n = query.len();
-        let mut features: Vec<(S::Feature, usize)> = Vec::with_capacity(n);
-        let mut seen: std::collections::HashSet<S::Feature> = std::collections::HashSet::new();
+    ) -> Result<HashSet<K>, IndexError> {
+        let mut postings = Vec::with_capacity(query.len());
+        for &feature in query {
+            let keys = self.store.posting_list(feature)?;
+            if !keys.is_empty() {
+                postings.push(keys);
+            }
+        }
 
-        for feature in query.iter() {
-            if !seen.insert(feature) {
-                continue;
-            }
-            let df = self.store.posting_list(feature)?.len();
-            if let Some(max_df) = config.max_df {
-                if df > max_df {
-                    continue;
-                }
-            }
-            features.push((feature, df));
+        if let Some(max_df) =
+            config.max_df.filter(|&max_df| postings.iter().any(|keys| keys.len() <= max_df))
+        {
+            postings.retain(|keys| keys.len() <= max_df);
         }
 
         if config.rare_first {
-            features.sort_by_key(|&(_, df)| df);
+            postings.sort_by_key(Vec::len);
         }
 
-        let mut candidates: HashMap<K, usize> = HashMap::new();
-        for (feature, _) in features {
-            for key in self.store.posting_list(feature)? {
-                *candidates.entry(key).or_default() += 1;
-            }
-        }
-
-        Ok(candidates)
+        Ok(postings.into_iter().flatten().collect())
     }
 }
 
@@ -124,8 +114,7 @@ where
     }
 
     fn record_false_positive(&self, key: &K) {
-        let current = self.metrics.get_metric(key).unwrap_or(0);
-        self.metrics.set_metric(key, current.saturating_add(1));
+        self.metrics.increment(key);
     }
 
     fn record_verified(&self, key: &K) {
@@ -166,29 +155,25 @@ where
         }
 
         let config = self.config();
-        let n = query.len();
-        let mut candidates = self.gather_candidates(query, &config)?;
+        let query: HashSet<_> = query.iter().collect();
+        let mut candidates = self.gather_candidates(&query, &config)?;
 
         if let Some(threshold) = config.fp_metric_threshold {
-            candidates.retain(|key, _| {
-                self.metrics.get_metric(key).map(|m| m < threshold).unwrap_or(true)
-            });
+            candidates
+                .retain(|key| self.metrics.get_metric(key).map(|m| m < threshold).unwrap_or(true));
         }
 
-        if let Some(t) = config.min_jaccard {
-            let min_overlap = min_overlap_for_jaccard(t, n);
-            candidates.retain(|_, &mut overlap| overlap >= min_overlap);
+        let mut scored = Vec::with_capacity(candidates.len());
+        for key in candidates {
+            let (overlap, doc_len) = self.store.matching_features(&key, &query)?;
+            if overlap == 0 {
+                continue;
+            }
+            let score = SimilarityScore::new_from_two(overlap, query.len(), doc_len).jaccard();
+            if config.min_jaccard.is_none_or(|threshold| threshold.is_nan() || score >= threshold) {
+                scored.push((key, score));
+            }
         }
-
-        let mut scored: Vec<(K, f64)> = candidates
-            .into_iter()
-            .map(|(key, overlap)| {
-                let query_len = query.distinct_len();
-                let doc_len = self.store.num_features(&key);
-                let score = SimilarityScore::new_from_two(overlap, query_len, doc_len);
-                (key, score.jaccard())
-            })
-            .collect();
 
         scored.sort_by(|left, right| {
             right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal)
@@ -222,6 +207,45 @@ mod tests {
 
     fn mk(vals: [u32; 6]) -> U32Sketch<6> {
         U32Sketch::new(vals)
+    }
+
+    #[test]
+    fn test_max_df_uses_full_jaccard_for_candidates() {
+        let index = idx_with(SearchConfig {
+            max_df: Some(1),
+            min_jaccard: Some(1.0),
+            ..SearchConfig::default()
+        });
+        let query = mk([1, 2, 3, 4, 5, 6]);
+        index.put(&1, query).unwrap();
+        index.put(&2, mk([1, 2, 3, 7, 8, 9])).unwrap();
+        assert_eq!(index.top_k(&query, 2).unwrap(), vec![(1, 1.0)]);
+
+        index.put(&3, query).unwrap();
+        let result = index.top_k(&query, 3).unwrap();
+        assert_eq!(result.len(), 2);
+        assert!(result.contains(&(1, 1.0)));
+        assert!(result.contains(&(3, 1.0)));
+    }
+
+    #[test]
+    fn test_parallel_false_positive_updates_preserve_count() {
+        let index = idx_with(SearchConfig::default());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        index.record_false_positive(&1);
+                    }
+                });
+            }
+        });
+        assert_eq!(index.get_metric(&1), Some(200));
+
+        for _ in 0..100 {
+            index.record_false_positive(&1);
+        }
+        assert_eq!(index.get_metric(&1), Some(u8::MAX));
     }
 
     #[test]

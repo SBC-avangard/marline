@@ -2,6 +2,8 @@
 
 use crate::index::error::IndexError;
 use crate::sketch::Sketch;
+use std::collections::HashSet;
+use std::hash::Hash;
 
 pub mod index_storage;
 pub use index_storage::IndexStorage;
@@ -23,6 +25,20 @@ where
 
     /// Returns the number of distinct features stored for `key` (0 if absent).
     fn num_features(&self, key: &K) -> usize;
+
+    /// Returns the number of matching features and the total feature count for an entry.
+    fn matching_features(&self, key: &K, query: &HashSet<F>) -> Result<(usize, usize), IndexError>
+    where
+        K: PartialEq,
+        F: Eq + Hash,
+    {
+        let total = self.num_features(key);
+        let mut overlap = 0;
+        for &feature in query {
+            overlap += usize::from(self.posting_list(feature)?.contains(key));
+        }
+        Ok((overlap.min(total), total))
+    }
 
     /// Returns the number of distinct indexed features.
     fn len_postings(&self) -> Result<usize, IndexError>;
