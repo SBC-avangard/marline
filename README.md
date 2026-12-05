@@ -1,13 +1,12 @@
 <div align="center">
 
-  # 🧹 Marline
+# 🧹 Marline
 
-  **Advanced Similarity-Based Chunking for Efficient Data Deduplication**
+**Advanced Similarity-Based Chunking for Efficient Data Deduplication**
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
+[![Build Status](https://github.com/SBC-avangard/marline/workflows/Rust/badge.svg)](.github/workflows/rust.yml)
 
-  [![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
-  [![Build Status](https://github.com/yourusername/marline/workflows/Rust/badge.svg)](.github/workflows/rust.yml)
-
-  [Documentation](https://docs.rs/marline) | [Examples](#examples) | [Contributing](#contributing)
+[Documentation](https://docs.rs/marline) | [Quick Start](#quick-start) | [Contributing](#contributing)
 
 </div>
 
@@ -26,141 +25,128 @@ Marline is a high-performance Rust library implementing **Similarity-Based Chunk
 
 ## 📦 Installation
 
-Add the following to your `Cargo.toml`:
+The workspace requires Rust 1.85 or newer because `marline_sketcher` uses Rust 2024. The workspace build with all features and the Quick Start doctest were verified on Rust 1.85.0 on Linux with the locally resolved dependencies.
+
+To use the SBC pipeline from another project, add these dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-marline_scrub = { git = "https://github.com/yourusername/marline.git" }
-marline_sketcher = { git = "https://github.com/yourusername/marline.git" }
+marline_scrub = { git = "https://github.com/SBC-avangard/marline.git" }
+marline_sketcher = { git = "https://github.com/SBC-avangard/marline.git" }
 chunkfs = { git = "https://github.com/Piletskii-Oleg/chunkfs.git", features = ["chunkers", "hashers"] }
 ```
 
-## 🚀 Quick Start
+## Quick Start
 
 ```rust
-use chunkfs::chunkers::{SizeParams, SuperChunker};
+use chunkfs::chunkers::{FastChunker, SizeParams};
 use chunkfs::hashers::Sha256Hasher;
 use chunkfs::FileSystem;
-use marline_scrub::{clusterer, decoder, encoder, hasher};
+use marline_scrub::clusterer::EqClusterer;
+use marline_scrub::decoder::GdeltaDecoder;
+use marline_scrub::encoder::GdeltaEncoder;
 use marline_scrub::{SBCMap, SBCScrubber};
-use marline_sketcher::SBCHash;
+use marline_sketcher::SpeedSketchHasher;
 use std::collections::HashMap;
 
 fn main() -> std::io::Result<()> {
-    // Create sample data
-    let data = vec![10; 1024 * 1024];
-    
-    // Configure chunking parameters
-    let chunk_size = SizeParams::new(2 * 1024, 8 * 1024, 16 * 1024);
-    
-    // Initialize filesystem with SBC scrubber
+    let data = vec![10; 128 * 1024];
+    let chunk_size = SizeParams::new(16 * 1024, 32 * 1024, 64 * 1024);
+    let scrubber = SBCScrubber::new(
+        SpeedSketchHasher::new(),
+        EqClusterer::new(0),
+        GdeltaEncoder::new(false),
+    );
     let mut fs = FileSystem::new_with_scrubber(
-        HashMap::default(),
-        SBCMap::new(decoder::GdeltaDecoder::new(false)),
-        Box::new(SBCScrubber::new(
-            hasher::AronovichHasher,
-            clusterer::GraphClusterer::default(),
-            encoder::GdeltaEncoder::new(false),
-        )),
+        HashMap::new(),
+        SBCMap::new(GdeltaDecoder::new(false)),
+        Box::new(scrubber),
         Sha256Hasher::default(),
     );
-    
-    // Write data to file
-    let mut handle = fs.create_file("file".to_string(), SuperChunker::new(chunk_size))?;
-    fs.write_to_file(&mut handle, &data)?;
-    fs.close_file(handle)?;
-    
-    // Read back and verify
-    let read_handle = fs.open_file_readonly("file")?;
-    let read = fs.read_file_complete(&read_handle)?;
-    
-    // Perform scrubbing and get metrics
-    let cdc_dedup_ratio = fs.cdc_dedup_ratio();
-    let res = fs.scrub().unwrap();
-    let sbc_dedup_ratio = fs.total_dedup_ratio();
-    
-    println!("CDC dedup ratio: {}", cdc_dedup_ratio);
-    println!("SBC dedup ratio: {}", sbc_dedup_ratio);
-    println!("Scrub results: {:?}", res);
-    
-    assert_eq!(read.len(), data.len());
+
+    let mut file = fs.create_file("example".to_string(), FastChunker::new(chunk_size))?;
+    fs.write_to_file(&mut file, &data)?;
+    fs.close_file(file)?;
+
+    fs.scrub()?;
+
+    let file = fs.open_file_readonly("example")?;
+    let restored = fs.read_file_complete(&file)?;
+    assert!(restored == data, "scrub must preserve the file contents");
     Ok(())
 }
 ```
 
+Cargo runs this example with `cargo test --doc -p marline_scrub`.
+
 ## 🏗️ Architecture
 
-Marline is organized into several modular crates:
-
-### [`marline_scrub`](marline_scrub/)
-Core SBC implementation with:
-- **Encoders**: Delta encoding algorithms (Gdelta, Xdelta, Zdelta, Levenshtein)
-- **Decoders**: Corresponding delta decoders
-- **Clusterers**: Graph-based and equality clustering
-- **Scrubber**: Main SBC orchestration logic
-
-### [`marline_sketcher`](marline_sketcher/)
-Similarity detection and hashing:
-- **Aronovich Hasher**: Fast similarity-based hashing
-- **ODESS Hasher**: Advanced sketching algorithm
-- **Broder's Method**: MinHash-based similarity estimation
-
-### [`marline_delta`](marline_delta/)
-Delta encoding utilities and shared components.
-
-### [`marline`](marline/)
-Example applications and benchmarks.
+| Crate                                          | Role                                                                                                           |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| [`marline`](marline/)                          | Example application and benchmark driver.                                                                      |
+| [`marline_scrub`](marline_scrub/)              | SBC pipeline for clustering similar chunks, encoding differences, and restoring data.                          |
+| [`marline_sketcher`](marline_sketcher/)        | Similarity sketches, including Aronovich, Odess, SpeedSketch, and Broder's method.                             |
+| [`marline_index`](marline_index/README.md)     | Sketch-based similarity search with linear and inverted indexes.                                               |
+| [`marline_palantir`](marline_palantir/)        | Palantir pipeline with hierarchical super-features, fingerprint and similarity tables, and benchmark binaries. |
+| [`marline_metrics`](marline_metrics/README.md) | Runtime measurements for instrumented stages.                                                                  |
+| [`marline_delta`](marline_delta/)              | Shared delta-encoding utilities.                                                                               |
 
 ## 🔧 Configuration
 
 ### Encoders
 
-| Encoder | Description | Use Case |
-|---------|-------------|----------|
-| `GdeltaEncoder` | General delta encoding | Most scenarios |
-| `XdeltaEncoder` | Xdelta algorithm | Binary data |
-| `ZdeltaEncoder` | Compressed delta | High compression needs |
-| `LevenshteinEncoder` | Edit distance based | Text data |
+| Encoder              | Description            | Use Case               |
+| -------------------- | ---------------------- | ---------------------- |
+| `GdeltaEncoder`      | General delta encoding | Most scenarios         |
+| `XdeltaEncoder`      | Xdelta algorithm       | Binary data            |
+| `ZdeltaEncoder`      | Compressed delta       | High compression needs |
+| `LevenshteinEncoder` | Edit distance based    | Text data              |
 
 ### Clusterers
 
-| Clusterer | Description | Performance |
-|-----------|-------------|-------------|
-| `GraphClusterer` | Graph-based clustering | High accuracy |
-| `EqClusterer` | Equality-based clustering | Fast, simple |
+| Clusterer        | Description               | Performance   |
+| ---------------- | ------------------------- | ------------- |
+| `GraphClusterer` | Graph-based clustering    | High accuracy |
+| `EqClusterer`    | Equality-based clustering | Fast, simple  |
 
 ### Hashers
 
-| Hasher            | Description | Speed |
-|-------------------|-------------|------|
-| `AronovichHasher` | Similarity-based hash | Medium |
-| `OdessHasher`     | Advanced sketching | Fast |
+| Hasher              | Description                            |
+| ------------------- | -------------------------------------- |
+| `AronovichHasher`   | Similarity-based hash                  |
+| `OdessHasher`       | Sketching with content-defined sampling |
+| `SpeedSketchHasher` | Similarity sketch used in Quick Start  |
 
-## 📊 Performance
+## 📊 Benchmark and metrics
 
-Marline is designed for high-performance scenarios:
+Run the example benchmark with stage timings enabled:
 
-- **Parallel Processing**: Utilizes Rayon for multi-threaded operations
-- **Memory Efficient**: Optimized data structures for minimal overhead
-- **Zero-Copy**: Where possible, avoids unnecessary data copying
+```bash
+MARLINE_METRICS=1 cargo run --release -p marline --bin marline
+```
 
-Benchmarks show significant improvements in deduplication ratios compared to traditional CDC (Content-Defined Chunking) approaches.
+The example uses a synthetic buffer of 10 MiB of zeros. It writes
+`measurements_2.csv` with timings and deduplication ratios. With
+`MARLINE_METRICS` set, it also writes `stage_metrics.csv` and
+`stage_metrics.json` in the current directory. See the
+[metrics guide](marline_metrics/README.md) for the recorded stages.
 
 ## 🧪 Testing
 
-Run the test suite:
+Build all workspace crates and run the test suite:
 
 ```bash
+cargo build --workspace --all-features
 cargo test --workspace
 ```
 
-Run with output:
+To run only the `marline_scrub` documentation tests, including the Quick Start:
 
 ```bash
-cargo test --workspace -- --nocapture
+cargo test --doc -p marline_scrub
 ```
 
-## 🤝 Contributing
+## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
@@ -188,8 +174,8 @@ This project is licensed under the Apache 2.0 License - see the [LICENSE](LICENS
 
 <div align="center">
 
-  **Built with ❤️ in Rust**
+**Built with ❤️ in Rust**
 
-  [⬆ Back to top](#-marline)
+[⬆ Back to top](#-marline)
 
 </div>
