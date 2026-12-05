@@ -99,7 +99,7 @@ mod test {
 
     #[test]
     fn test_data_recovery_speedsketch_custom_masks() {
-        const CHUNK_SIZE: usize = 4096;
+        const AVG_CHUNK_SIZE: usize = 4096;
 
         let config = SpeedSketchConfig::uniform(7, 99).unwrap();
         let mut fs = FileSystem::new_with_scrubber(
@@ -108,12 +108,12 @@ mod test {
             Box::new(SBCScrubber::new_speedsketch(config, clusterer::EqClusterer::new(0), false)),
             Sha256Hasher::default(),
         );
-        let base: Vec<u8> = (0..=u8::MAX).cycle().take(CHUNK_SIZE).collect();
+        let base: Vec<u8> = (0..=u8::MAX).cycle().take(AVG_CHUNK_SIZE).collect();
         let mut similar = base.clone();
-        similar[CHUNK_SIZE - 1] ^= 1;
+        similar[AVG_CHUNK_SIZE - 1] ^= 1;
         let data = [base, similar].concat();
 
-        let mut handle = fs.create_file("file", FSChunker::new(CHUNK_SIZE)).unwrap();
+        let mut handle = fs.create_file("file", FSChunker::new(AVG_CHUNK_SIZE)).unwrap();
         fs.write_to_file(&mut handle, &data).unwrap();
         fs.close_file(handle).unwrap();
 
