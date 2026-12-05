@@ -17,8 +17,8 @@ pub trait SuperFeatureGenerator {
 
     /// Groups raw features into super-features.
     ///
-    /// Returns an error when the input is shorter than the configured feature count.
-    /// Features beyond that count are ignored.
+    /// Returns an error when the input is too short to fill all complete groups.
+    /// Features outside the complete groups are ignored.
     fn generate_from_raw(&self, features: &[u32]) -> Result<Vec<SuperFeature>, PalantirError>;
 }
 
@@ -148,10 +148,19 @@ impl SuperFeatureGenerator for PalantirHasher {
     }
 
     fn generate_from_raw(&self, features: &[u32]) -> Result<Vec<SuperFeature>, PalantirError> {
-        let features = features.get(..self.features_num).ok_or_else(|| {
+        let required = self
+            .tier_list
+            .iter()
+            .map(|&size| {
+                let size = size as usize;
+                self.features_num - self.features_num % size
+            })
+            .max()
+            .unwrap_or(0);
+        let features = features.get(..required).ok_or_else(|| {
             PalantirError::HashError(format!(
                 "expected at least {} raw features, got {}",
-                self.features_num,
+                required,
                 features.len(),
             ))
         })?;
@@ -224,6 +233,18 @@ impl SuperFeatureGenerator for PalantirHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_generate_from_raw_accepts_only_complete_groups() {
+        let hasher = PalantirHasher::with_features_num(7, vec![5, 4], 13);
+        let features = [0; 13];
+
+        assert_eq!(hasher.generate_from_raw(&features[..12]).unwrap().len(), 5);
+        assert!(matches!(
+            hasher.generate_from_raw(&features[..11]),
+            Err(PalantirError::HashError(_))
+        ));
+    }
 
     #[test]
     fn test_generate_from_raw_validates_configured_feature_count() {

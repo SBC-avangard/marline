@@ -85,15 +85,15 @@ where
         self.read().entries.get(key).map_or(0, |entry| entry.features.len())
     }
 
-    fn matching_features(&self, key: &K, query: &HashSet<F>) -> Result<(usize, usize), IndexError> {
-        Ok(self.read().entries.get(key).map_or((0, 0), |entry| {
-            let features = &entry.features;
-            (features.iter().filter(|feature| query.contains(feature)).count(), features.len())
+    fn matching_features(
+        &self,
+        key: &K,
+        query: &HashSet<F>,
+    ) -> Result<(usize, usize, Option<usize>), IndexError> {
+        Ok(self.read().entries.get(key).map_or((0, 0, None), |entry| {
+            let overlap = entry.features.iter().filter(|feature| query.contains(feature)).count();
+            (overlap, entry.features.len(), Some(entry.order))
         }))
-    }
-
-    fn insertion_order(&self, key: &K) -> Option<usize> {
-        self.read().entries.get(key).map(|entry| entry.order)
     }
 
     fn len_postings(&self) -> Result<usize, IndexError> {

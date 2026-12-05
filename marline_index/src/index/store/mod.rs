@@ -26,8 +26,14 @@ where
     /// Returns the number of distinct features stored for `key` (0 if absent).
     fn num_features(&self, key: &K) -> usize;
 
-    /// Returns the number of matching features and the total feature count for an entry.
-    fn matching_features(&self, key: &K, query: &HashSet<F>) -> Result<(usize, usize), IndexError>
+    /// Returns the matching feature count, total feature count, and optional insertion order.
+    ///
+    /// Backends that track insertion order should read all three from the same entry.
+    fn matching_features(
+        &self,
+        key: &K,
+        query: &HashSet<F>,
+    ) -> Result<(usize, usize, Option<usize>), IndexError>
     where
         K: PartialEq,
         F: Eq + Hash,
@@ -37,14 +43,7 @@ where
         for &feature in query {
             overlap += usize::from(self.posting_list(feature)?.contains(key));
         }
-        Ok((overlap.min(total), total))
-    }
-
-    /// Returns the entry's insertion order for breaking ties between equal scores.
-    ///
-    /// Backends that do not track insertion order may return `None`.
-    fn insertion_order(&self, _key: &K) -> Option<usize> {
-        None
+        Ok((overlap.min(total), total, None))
     }
 
     /// Returns the number of distinct indexed features.

@@ -66,10 +66,10 @@ where
 
         let mut scored = Vec::with_capacity(candidates.len());
         for key in candidates {
-            let (overlap, doc_len) = self.store.matching_features(&key, &query)?;
+            let (overlap, doc_len, order) = self.store.matching_features(&key, &query)?;
             if overlap > 0 {
                 let score = SimilarityScore::new_from_two(overlap, query.len(), doc_len);
-                let order = self.store.insertion_order(&key).unwrap_or(usize::MAX);
+                let order = order.unwrap_or(usize::MAX);
                 scored.push((key, score.jaccard(), order));
             }
         }
