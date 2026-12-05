@@ -341,6 +341,10 @@ impl SpeedSketchHash {
     fn from_sketch(sketch: u64, config_id: Option<u64>) -> Self {
         SpeedSketchHash { sketch, feature: [feature_of(sketch) as u64], config_id }
     }
+
+    fn has_same_similarity_key(&self, other: &Self) -> bool {
+        self.feature == other.feature && self.config_id == other.config_id
+    }
 }
 
 impl hash::Hash for SpeedSketchHash {
@@ -353,7 +357,7 @@ impl hash::Hash for SpeedSketchHash {
 
 impl PartialEq for SpeedSketchHash {
     fn eq(&self, other: &Self) -> bool {
-        self.feature == other.feature && self.config_id == other.config_id
+        self.has_same_similarity_key(other)
     }
 }
 
