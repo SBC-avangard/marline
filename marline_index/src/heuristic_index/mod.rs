@@ -171,16 +171,15 @@ where
             }
             let score = SimilarityScore::new_from_two(overlap, query.len(), doc_len).jaccard();
             if config.min_jaccard.is_none_or(|threshold| threshold.is_nan() || score >= threshold) {
-                scored.push((key, score));
+                let order = self.store.insertion_order(&key).unwrap_or(usize::MAX);
+                scored.push((key, score, order));
             }
         }
 
-        scored.sort_by(|left, right| {
-            right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.2.cmp(&right.2)));
         scored.truncate(k);
 
-        Ok(scored)
+        Ok(scored.into_iter().map(|(key, score, _)| (key, score)).collect())
     }
 
     fn clear(&self) -> Result<(), Self::Error> {
@@ -207,6 +206,20 @@ mod tests {
 
     fn mk(vals: [u32; 6]) -> U32Sketch<6> {
         U32Sketch::new(vals)
+    }
+
+    #[test]
+    fn test_equal_scores_prefer_first_inserted_key() {
+        let index = idx();
+        let sketch = U32Sketch::new([1, 2, 3, 4, 5, 6]);
+        index.put(&20, sketch).unwrap();
+        index.put(&10, sketch).unwrap();
+        assert_eq!(index.top_k(&sketch, 2).unwrap(), vec![(20, 1.0), (10, 1.0)]);
+        assert_eq!(index.get(&sketch).unwrap(), Some(20));
+
+        index.remove(&20).unwrap();
+        index.put(&20, sketch).unwrap();
+        assert_eq!(index.get(&sketch).unwrap(), Some(10));
     }
 
     #[test]

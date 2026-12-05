@@ -82,9 +82,9 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> OnlineSBC<S, [u8; 32]
                         // in-pass features.
                         let sf = collect_raw_features(chunk_data, CHUNK_MIN_SIZE);
                         debug_assert!(sf == sf_raw, "two-pass features must equal in-pass");
-                        self.sf_gen.generate_from_raw(&sf)
+                        self.sf_gen.generate_from_raw(&sf)?
                     } else {
-                        self.sf_gen.generate_from_raw(&sf_raw)
+                        self.sf_gen.generate_from_raw(&sf_raw)?
                     };
 
                     match self.metadata_manager.lookup_super_features(&super_features) {

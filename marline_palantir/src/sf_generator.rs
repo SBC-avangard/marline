@@ -1,3 +1,4 @@
+use crate::error::PalantirError;
 use crate::types::{Chunk, SuperFeature};
 use crate::utils::{deterministic_coefficients, lcm_vec, DEFAULT_SEED};
 use crate::GEAR;
@@ -14,7 +15,11 @@ pub trait SuperFeatureGenerator {
 
     fn generate_with_table(&self, chunk: &Chunk) -> (Vec<SuperFeature>, HashMap<u32, u32>);
 
-    fn generate_from_raw(&self, features: &[u32]) -> Vec<crate::types::SuperFeature>;
+    /// Groups raw features into super-features.
+    ///
+    /// Returns an error when the input is shorter than the configured feature count.
+    /// Features beyond that count are ignored.
+    fn generate_from_raw(&self, features: &[u32]) -> Result<Vec<SuperFeature>, PalantirError>;
 }
 
 /// Generates super-features using a gear-hash rolling hash with random linear projections.
@@ -142,7 +147,14 @@ impl SuperFeatureGenerator for PalantirHasher {
         super_features
     }
 
-    fn generate_from_raw(&self, features: &[u32]) -> Vec<crate::types::SuperFeature> {
+    fn generate_from_raw(&self, features: &[u32]) -> Result<Vec<SuperFeature>, PalantirError> {
+        let features = features.get(..self.features_num).ok_or_else(|| {
+            PalantirError::HashError(format!(
+                "expected at least {} raw features, got {}",
+                self.features_num,
+                features.len(),
+            ))
+        })?;
         let capacity =
             self.tier_list.iter().map(|tier| self.features_num as u32 / tier).sum::<u32>() as usize;
         let mut super_features: Vec<SuperFeature> = Vec::with_capacity(capacity);
@@ -162,7 +174,7 @@ impl SuperFeatureGenerator for PalantirHasher {
             }
         }
 
-        super_features
+        Ok(super_features)
     }
 
     fn generate_with_table(&self, chunk: &Chunk) -> (Vec<SuperFeature>, HashMap<u32, u32>) {
@@ -206,5 +218,28 @@ impl SuperFeatureGenerator for PalantirHasher {
         }
 
         (super_features, HashMap::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_from_raw_validates_configured_feature_count() {
+        let hasher = PalantirHasher::new(7, vec![4, 5]);
+        let features = [0; 20];
+        assert!(matches!(
+            hasher.generate_from_raw(&features[..12]),
+            Err(PalantirError::HashError(_))
+        ));
+        assert_eq!(hasher.generate_from_raw(&features).unwrap().len(), 9);
+
+        let hasher = PalantirHasher::new(7, vec![3, 2]);
+        assert_eq!(hasher.generate_from_raw(&features[..6]).unwrap().len(), 5);
+        assert!(
+            hasher.generate_from_raw(&features).unwrap()
+                == hasher.generate_from_raw(&features[..6]).unwrap()
+        );
     }
 }

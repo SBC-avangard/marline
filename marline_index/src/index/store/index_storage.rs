@@ -11,13 +11,23 @@ pub struct IndexStorage<K, F> {
 
 struct IndexState<K, F> {
     postings: HashMap<F, HashSet<K>>,
-    entries: HashMap<K, Vec<F>>,
+    entries: HashMap<K, StoredEntry<F>>,
+    next_order: usize,
+}
+
+struct StoredEntry<F> {
+    features: Vec<F>,
+    order: usize,
 }
 
 impl<K, F> IndexStorage<K, F> {
     pub fn new() -> Self {
         Self {
-            state: RwLock::new(IndexState { postings: HashMap::new(), entries: HashMap::new() }),
+            state: RwLock::new(IndexState {
+                postings: HashMap::new(),
+                entries: HashMap::new(),
+                next_order: 0,
+            }),
         }
     }
 
@@ -72,13 +82,18 @@ where
     }
 
     fn num_features(&self, key: &K) -> usize {
-        self.read().entries.get(key).map_or(0, Vec::len)
+        self.read().entries.get(key).map_or(0, |entry| entry.features.len())
     }
 
     fn matching_features(&self, key: &K, query: &HashSet<F>) -> Result<(usize, usize), IndexError> {
-        Ok(self.read().entries.get(key).map_or((0, 0), |features| {
+        Ok(self.read().entries.get(key).map_or((0, 0), |entry| {
+            let features = &entry.features;
             (features.iter().filter(|feature| query.contains(feature)).count(), features.len())
         }))
+    }
+
+    fn insertion_order(&self, key: &K) -> Option<usize> {
+        self.read().entries.get(key).map(|entry| entry.order)
     }
 
     fn len_postings(&self) -> Result<usize, IndexError> {
@@ -89,6 +104,7 @@ where
         let mut state = self.write();
         state.postings.clear();
         state.entries.clear();
+        state.next_order = 0;
         Ok(())
     }
 }
@@ -108,20 +124,21 @@ where
             }
         }
         let mut state = self.write();
-        let IndexState { entries, postings } = &mut *state;
+        let IndexState { entries, postings, next_order } = &mut *state;
         if let Entry::Vacant(entry) = entries.entry(key.clone()) {
             for &feature in &features {
                 postings.entry(feature).or_default().insert(key.clone());
             }
-            entry.insert(features);
+            entry.insert(StoredEntry { features, order: *next_order });
+            *next_order += 1;
         }
         Ok(())
     }
 
     fn remove_entry(&self, key: &K) -> Result<(), IndexError> {
         let mut state = self.write();
-        if let Some(features) = state.entries.remove(key) {
-            for feature in features {
+        if let Some(entry) = state.entries.remove(key) {
+            for feature in entry.features {
                 state.remove_posting(feature, key);
             }
         }

@@ -568,12 +568,7 @@ impl<'a> FastCDC<'a> {
         level: Normalization,
         seed: u64,
     ) -> Self {
-        assert!(min_size >= MINIMUM_MIN);
-        assert!(min_size <= MINIMUM_MAX);
-        assert!(avg_size >= AVERAGE_MIN);
-        assert!(avg_size <= AVERAGE_MAX);
-        assert!(max_size >= MAXIMUM_MIN);
-        assert!(max_size <= MAXIMUM_MAX);
+        validate_sizes(min_size, avg_size, max_size);
         let bits = logarithm2(avg_size);
         let normalization = level.bits();
         let mask_s = MASKS[(bits + normalization) as usize];
@@ -624,6 +619,15 @@ impl<'a> FastCDC<'a> {
         );
         (hash, start + count, rf)
     }
+}
+
+fn validate_sizes(min_size: usize, avg_size: usize, max_size: usize) {
+    assert!(min_size >= MINIMUM_MIN);
+    assert!(min_size <= MINIMUM_MAX);
+    assert!(avg_size >= AVERAGE_MIN);
+    assert!(avg_size <= AVERAGE_MAX);
+    assert!(max_size >= MAXIMUM_MIN);
+    assert!(max_size <= MAXIMUM_MAX);
 }
 
 impl Iterator for FastCDC<'_> {
@@ -788,12 +792,7 @@ impl<R: Read> StreamCDC<R> {
         level: Normalization,
         seed: u64,
     ) -> Self {
-        debug_assert!(min_size >= MINIMUM_MIN);
-        debug_assert!(min_size <= MINIMUM_MAX);
-        debug_assert!(avg_size >= AVERAGE_MIN);
-        debug_assert!(avg_size <= AVERAGE_MAX);
-        debug_assert!(max_size >= MAXIMUM_MIN);
-        debug_assert!(max_size <= MAXIMUM_MAX);
+        validate_sizes(min_size, avg_size, max_size);
         let bits = logarithm2(avg_size);
         let normalization = level.bits();
         let mask_s = MASKS[(bits + normalization) as usize];
@@ -905,6 +904,36 @@ impl<R: Read> Iterator for StreamCDC<R> {
 mod tests {
     use super::*;
     use std::fs::{self, File};
+
+    #[test]
+    #[should_panic]
+    fn test_stream_rejects_minimum_below_range() {
+        StreamCDC::new(&[][..], MINIMUM_MIN - 1, 16 * 1024, 64 * 1024);
+    }
+
+    #[test]
+    fn test_stream_matches_in_memory_chunks_and_features() {
+        let data = include_bytes!("../test/fixtures/SekienAkashita.jpg");
+        let memory: Vec<_> = FastCDC::new(data, 4096, 16384, 65535).collect();
+        let stream: Vec<_> =
+            StreamCDC::new(&data[..], 4096, 16384, 65535).collect::<Result<_, _>>().unwrap();
+
+        assert!(memory.len() > 1, "fixture should span multiple chunks");
+        assert!(memory.iter().any(|(_, features)| features.iter().any(|&value| value != 0)));
+        assert_eq!(stream.len(), memory.len());
+        for ((actual, actual_features), (expected, expected_features)) in stream.iter().zip(memory)
+        {
+            assert_eq!(actual.offset, expected.offset as u64);
+            assert_eq!(actual.length, expected.length);
+            assert_eq!(actual.hash, expected.hash);
+            assert_eq!(*actual_features, expected_features);
+            assert!(
+                actual.data == data[expected.offset..expected.offset + expected.length],
+                "streaming chunk bytes differ at offset {}",
+                expected.offset,
+            );
+        }
+    }
 
     #[test]
     #[should_panic]

@@ -40,6 +40,13 @@ where
         Ok((overlap.min(total), total))
     }
 
+    /// Returns the entry's insertion order for breaking ties between equal scores.
+    ///
+    /// Backends that do not track insertion order may return `None`.
+    fn insertion_order(&self, _key: &K) -> Option<usize> {
+        None
+    }
+
     /// Returns the number of distinct indexed features.
     fn len_postings(&self) -> Result<usize, IndexError>;
 

@@ -80,6 +80,16 @@ mod tests {
     }
 
     #[test]
+    fn test_equal_scores_prefer_first_inserted_key() {
+        let index = LinearSearchIndex::new();
+        let sketch = crate::sketch::U32Sketch::new([1, 2, 3]);
+        index.put(&20, sketch).unwrap();
+        index.put(&10, sketch).unwrap();
+        assert_eq!(index.top_k(&sketch, 2).unwrap(), vec![(20, 1.0), (10, 1.0)]);
+        assert_eq!(index.get(&sketch).unwrap(), Some(20));
+    }
+
+    #[test]
     fn put_ignores_existing_key() {
         let index = LinearSearchIndex::new();
         index.put(&1, mk([1, 2, 3])).unwrap();

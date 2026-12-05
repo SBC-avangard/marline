@@ -37,6 +37,10 @@ where
         self.0.matching_features(key, query)
     }
 
+    fn insertion_order(&self, key: &K) -> Option<usize> {
+        self.0.insertion_order(key)
+    }
+
     fn len_postings(&self) -> Result<usize, IndexError> {
         self.0.len_postings()
     }
