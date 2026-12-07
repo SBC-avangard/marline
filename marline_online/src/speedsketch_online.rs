@@ -205,6 +205,11 @@ mod tests {
             online.get_chunk(fingerprint.as_bytes()).unwrap() == child,
             "recovered data differs"
         );
+
+        // This byte can only appear in the decoded output if the delta copies from its base.
+        let modified_base = vec![u8::MAX; base.len()];
+        let decoded = GdeltaDecoder::new(true).decode_chunk(modified_base, instructions);
+        assert!(decoded.contains(&u8::MAX), "stored Zstd delta must copy bytes from its base");
     }
 
     #[test]
