@@ -7,6 +7,7 @@ use marline_scrub::encoder::GdeltaEncoder;
 use marline_sketcher::speedsketch::WORD_SIZE;
 use marline_sketcher::{SBCHash, SBCHasher, SpeedSketchConfig, SpeedSketchHash, SpeedSketchHasher};
 use std::collections::HashMap;
+use std::fmt;
 
 const MIN_CHUNK_SIZE: usize = 4 * 1024;
 const AVG_CHUNK_SIZE: usize = 8 * 1024;
@@ -14,7 +15,6 @@ const MAX_CHUNK_SIZE: usize = 64 * 1024;
 
 type Fingerprint = [u8; 32];
 
-#[derive(Debug)]
 enum StoredChunk {
     Full { data: Box<[u8]>, hash: SpeedSketchHash },
     Delta { base: Fingerprint, instructions: Box<[u8]> },
@@ -23,7 +23,6 @@ enum StoredChunk {
 /// In-memory online SBC using FastCDC, SpeedSketch and Gdelta.
 ///
 /// Each `write` chunks one complete buffer. The index and stored chunks are reused across writes.
-#[derive(Debug)]
 pub struct SpeedSketchOnline {
     chunker: FastChunker,
     hasher: SpeedSketchHasher,
@@ -32,6 +31,16 @@ pub struct SpeedSketchOnline {
     chunks: HashMap<Fingerprint, StoredChunk>,
     bases: HashMap<u32, Fingerprint>,
     stored_bytes: usize,
+}
+
+impl fmt::Debug for SpeedSketchOnline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeedSketchOnline")
+            .field("chunk_count", &self.chunks.len())
+            .field("base_count", &self.bases.len())
+            .field("stored_bytes", &self.stored_bytes)
+            .finish()
+    }
 }
 
 impl Default for SpeedSketchOnline {
@@ -152,6 +161,26 @@ impl OnlineSBC<SpeedSketchHasher, Fingerprint, GdeltaEncoder, 1> for SpeedSketch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_reports_only_storage_size_and_counts() {
+        let mut online = SpeedSketchOnline::new();
+        let base = [0; 1024];
+        let mut child = base;
+        child[512] = 1;
+
+        online.write(&base).unwrap();
+        online.write(&child).unwrap();
+
+        let expected = format!(
+            "SpeedSketchOnline {{ chunk_count: 2, base_count: 1, stored_bytes: {} }}",
+            online.bytes_stored()
+        );
+        assert!(
+            format!("{online:?}") == expected,
+            "Debug must only include storage size and counts"
+        );
+    }
 
     #[test]
     fn test_default_zstd_delta_round_trips_and_counts_stored_bytes() {
