@@ -33,7 +33,7 @@ default = []
 runtime-metrics = ["dep:marline_metrics", "marline_scrub/runtime-metrics"]
 ```
 
-Код приложения, использующий `MetricsRecorder` или `SBCScrubber::with_metrics`, также нужно оградить `#[cfg(feature = "runtime-metrics")]`, иначе он не соберётся при отключённом feature. Например, workspace-бинарник `marline` включает этот feature по умолчанию, но позволяет выключить его через `--no-default-features`.
+Код приложения, использующий `MetricsRecorder` или `SBCScrubber::with_metrics`, пометьте `#[cfg(feature = "runtime-metrics")]`, если этот feature опционален.
 
 ## 2. Добавить стадию
 
@@ -162,10 +162,6 @@ for metric in snapshot.stages() {
 
 `StageMetrics` предоставляет методы `count()`, `total()`, `average()`, `min()`, `max()` и приближённые `p50()`, `p90()`, `p99()`. Перцентили — верхние границы bucket-ов гистограммы с фиксированной памятью.
 
-При одном измерении приложение `marline` выводит его длительность в консоли, оставляет поля перцентилей пустыми в `stage_metrics.csv` и записывает в них `null` в `stage_metrics.json`.
-
 Batch сливает локальные агрегаты в recorder в `Drop`. Если snapshot нужен сразу после вызова, уничтожьте batch явно через `drop(batch)` до `snapshot()`. Snapshot содержит только стадии, для которых записано хотя бы одно измерение.
 
 `clear()` инвалидирует уже созданные batch: их локальные samples не попадут обратно в очищенный recorder. Batch, созданный после очистки, агрегирует данные как обычно.
-
-Для бинарника workspace можно отключить recorder вместе со всем instrumentation командой `cargo run -p marline --no-default-features`. По умолчанию пакет `marline` включает `runtime-metrics`, но сбор самих samples включается только переменной окружения `MARLINE_METRICS`.

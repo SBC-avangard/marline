@@ -24,4 +24,7 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
       - name: Run binary
-        run: cargo run --bin marline --verbose --release
+        run: >-
+          cargo run --bin marline --verbose --release --
+          --cdc-min 4096 --cdc-avg 8192 --cdc-max 65536
+          --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345 README.md

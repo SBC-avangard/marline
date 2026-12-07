@@ -18,7 +18,7 @@ marline_utils = {path = "../marline_utils"}
 zstd.workspace = true
 num = "0.4"
 blake3.workspace = true
-marline_cli = { path = "../marline_cli" }
+marline_cli.workspace = true
 serde = { version = "1", features = ["derive"] }
 csv = "1.4"
 
