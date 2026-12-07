@@ -216,8 +216,13 @@ impl Encoder for GdeltaEncoder {
 }
 
 impl GdeltaEncoder {
+    /// Length of the words [`Self::encode_data`] and
+    /// [`Self::encode_data_with_manifest`] match between chunks. A manifest
+    /// passed to the latter must index the base by words of this length.
+    pub const WORD_SIZE: usize = 16;
+
     pub fn encode_data(&self, new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
-        let word_size: usize = 16;
+        let word_size: usize = Self::WORD_SIZE;
         if new_chunk.len() < word_size || base_chunk.len() < word_size {
             return new_chunk.to_vec();
         }
@@ -307,7 +312,7 @@ impl GdeltaEncoder {
         let base_len = base_chunk.len();
 
         let new_len = new_chunk.len();
-        let word_size: usize = 16;
+        let word_size: usize = Self::WORD_SIZE;
         if new_len < word_size || base_len < word_size {
             return new_chunk.to_vec();
         }
