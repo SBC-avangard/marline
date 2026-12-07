@@ -7,6 +7,7 @@ use marline_index::index::IndexError;
 use marline_index::index::SketchIndexApi;
 use marline_index::sketch::Sketch;
 use marline_index::sketch::U32Sketch;
+use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -120,6 +121,14 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         self.metrics.set_metric(block_id, value);
     }
 
+    /// Finds a block sharing a super-feature with `features` and applies `f`
+    /// to its lifetime metric.
+    ///
+    /// A match without a metric is a block whose cleanup failed half-way (see
+    /// [`Self::update_and_clean`]): its removal from the index is finished here
+    /// and the search goes on. Each such block is tried once: if it still
+    /// matches after its removal, the index cannot drop it and the search
+    /// stops with `None` instead of spinning on it.
     pub fn get_with_upd_metric(
         &self,
         features: &[SuperFeature],
@@ -128,18 +137,147 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         let vals: [u32; N] =
             features.iter().map(SuperFeature::value).collect::<Vec<_>>().try_into().ok()?;
         let query = U32Sketch::new(vals);
-        let result = self.index.get(&query).unwrap_or(None)?;
-        let old = self.metrics.get_metric(&result).unwrap_or(0);
-        self.metrics.set_metric(&result, f(old));
-        Some(result)
+        let mut removed = HashSet::new();
+        loop {
+            let result = self.index.get(&query).ok()??;
+            if let Some(old) = self.metrics.get_metric(&result) {
+                self.metrics.set_metric(&result, f(old));
+                return Some(result);
+            }
+            self.index.remove(&result).ok()?;
+            // Every pass removes a new orphan or returns, so the loop ends.
+            if !removed.insert(result) {
+                return None;
+            }
+        }
     }
 
+    /// Applies `update_fn` to the lifetime metric of every block, then drops
+    /// the blocks for which `cleanup_fn` holds: their metric and their sketch,
+    /// so expired super-features no longer match. Returns the dropped blocks.
+    ///
+    /// Metrics go first. If removing a sketch fails, the error is returned and
+    /// the remaining expired blocks keep their sketches without a metric;
+    /// [`Self::get_with_upd_metric`] removes such a block when it next matches.
     pub fn update_and_clean(
         &self,
         mut update_fn: impl FnMut(Metric) -> Metric,
         cleanup_fn: impl Fn(Metric) -> bool,
-    ) -> Result<(), IndexError> {
-        self.metrics.update_and_clean(&mut |m| *m = update_fn(*m), &|m| cleanup_fn(m));
-        Ok(())
+    ) -> Result<Vec<BlockID<H>>, IndexError> {
+        let expired =
+            self.metrics.update_and_clean(&mut |m| *m = update_fn(*m), &|m| cleanup_fn(m));
+        for block_id in &expired {
+            self.index.remove(block_id)?;
+        }
+        Ok(expired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::Duration;
+
+    fn sfs(values: [u32; 2]) -> Vec<SuperFeature> {
+        values.iter().map(|&v| SuperFeature::new(0, v)).collect()
+    }
+
+    #[test]
+    fn test_update_and_clean_drops_expired_blocks_from_index() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let short = BlockID::new([1; 32]);
+        let long = BlockID::new([2; 32]);
+        table.insert(&short, &sfs([10, 11]), 1);
+        table.insert(&long, &sfs([20, 21]), 2);
+
+        let expired = table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+
+        assert!(expired == [short.clone()], "only the short-lived block expires");
+        assert!(table.nearest(&sfs([10, 11])).is_none(), "expired block must not match");
+        assert_eq!(table.get_key_metric(&short), None);
+        assert!(table.nearest(&sfs([20, 21])) == Some(long.clone()), "long-lived block must match");
+        assert_eq!(table.get_key_metric(&long), Some(1));
+
+        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+
+        assert!(table.nearest(&sfs([20, 21])).is_none(), "expired block must not match");
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn test_update_and_clean_keeps_blocks_that_never_expire() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let block = BlockID::new([3; 32]);
+        table.insert(&block, &sfs([30, 31]), 0);
+
+        for _ in 0..10 {
+            table.update_and_clean(|_| 0, |_| false).unwrap();
+        }
+
+        assert!(table.nearest(&sfs([30, 31])) == Some(block), "eternal block must match");
+    }
+
+    #[test]
+    fn test_match_without_metric_is_removed() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let orphan = BlockID::new([5; 32]);
+        let alive = BlockID::new([6; 32]);
+        table.insert(&orphan, &sfs([50, 51]), 1);
+        table.insert(&alive, &sfs([50, 52]), 1);
+        // State left by a cleanup that dropped the metric but not the sketch.
+        table.metrics.remove_metric(&orphan);
+
+        assert!(
+            table.get_with_upd_metric(&sfs([50, 51]), |m| m) == Some(alive),
+            "search must skip the orphan and find the live block"
+        );
+        assert!(table.get_with_upd_metric(&sfs([51, 51]), |m| m).is_none(), "orphan must be gone");
+        assert!(table.nearest(&sfs([51, 51])).is_none(), "orphan sketch must be removed");
+    }
+
+    /// Runs `f` on its own thread and fails the test if it takes longer than
+    /// `secs` seconds, so that a hang fails CI instead of stalling it.
+    fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(secs)) {
+            Ok(value) => value,
+            Err(RecvTimeoutError::Timeout) => panic!("did not finish within {secs} s"),
+            Err(RecvTimeoutError::Disconnected) => panic!("panicked, see its output above"),
+        }
+    }
+
+    #[test]
+    fn test_unremovable_orphan_does_not_hang() {
+        let found = with_timeout(10, || {
+            let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+            let orphan = BlockID::new([7; 32]);
+            // Postings without an entry: what a remove_entry that failed
+            // half-way leaves behind. Removing it again succeeds without
+            // removing anything.
+            table.store.insert_posting(60, orphan.clone()).unwrap();
+            table.store.insert_posting(61, orphan).unwrap();
+            table.get_with_upd_metric(&sfs([60, 61]), |m| m).is_some()
+        });
+
+        assert!(!found, "an unremovable orphan must not be returned");
+    }
+
+    #[test]
+    fn test_reinsert_restarts_lifetime() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let block = BlockID::new([4; 32]);
+        table.insert(&block, &sfs([40, 41]), 2);
+        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+
+        // A duplicate refreshes its super-features into the current version.
+        table.insert(&block, &sfs([40, 41]), 2);
+        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+
+        assert!(table.nearest(&sfs([40, 41])) == Some(block), "refreshed block must match");
     }
 }

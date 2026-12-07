@@ -11,6 +11,17 @@ use marline_palantir::palantir_scrubber::PalantirScrubber;
 use marline_palantir::sf_generator::{PalantirHasher, SuperFeatureGenerator};
 use marline_palantir::types::{BlockID, Chunk, TierConfig};
 
+/// Deterministic incompressible noise from a 32-bit LCG (top byte of each
+/// state); the same `seed` always gives the same bytes.
+fn lcg_bytes(len: usize, mut seed: u32) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect()
+}
+
 fn hash_data(data: &[u8]) -> [u8; 32] {
     Sha256Hasher::default().hash(data)
 }
@@ -54,13 +65,7 @@ fn similar_chunks() {
         SearchConfig::default(),
     );
 
-    let mut state = 0x1234_5678u32;
-    let base: Vec<u8> = (0..8192)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        })
-        .collect();
+    let base = lcg_bytes(8192, 0x1234_5678);
     let mut similar = base.clone();
     for item in similar[4096..4112].iter_mut() {
         *item = item.wrapping_add(7);
@@ -107,14 +112,54 @@ fn similar_chunks() {
     }
 }
 
+/// Produces incompressible "deltas" as long as the new chunk, so every match
+/// fails the false-positive filter. Has no manifests.
+struct NoiseEncoder;
+
+impl Encoder for NoiseEncoder {
+    fn encode(&self, new_chunk: &[u8], _base_chunk: &[u8]) -> Vec<u8> {
+        lcg_bytes(new_chunk.len(), 0x9E37_79B9)
+    }
+
+    fn decode(&self, _base_chunk: &[u8], _delta: &[u8]) -> Vec<u8> {
+        unreachable!("no delta survives the filter")
+    }
+
+    fn name(&self) -> &'static str {
+        "noise"
+    }
+}
+
+#[test]
+fn rejected_delta_can_serve_as_base() {
+    let mut scrubber = PalantirScrubber::new(
+        PalantirHasher::new(7, vec![4, 3, 2]),
+        NoiseEncoder,
+        TierConfig::new([4, 3, 2]),
+        LifecycleManager::<3>::default_configs(),
+        SearchConfig::default(),
+    );
+
+    let base = lcg_bytes(8192, 0x1234_5678);
+
+    // Every variant matches an earlier one, fails the filter and is stored on
+    // its own; later variants then pick such rejected blocks as their base.
+    let mut target_map = HashMap::new();
+    for i in 0..16 {
+        let mut variant = base.clone();
+        variant[i * 500] ^= 0xFF;
+        let hash = hash_data(&variant);
+        let mut database = HashMap::new();
+        database.insert(hash, DataContainer::from(variant.clone()));
+        scrubber.scrub(&mut database, &mut target_map).unwrap();
+
+        assert!(target_map[&hash] == variant, "rejected delta must be stored raw (variant {i})");
+    }
+    assert_eq!(scrubber.delta_stored(), 0);
+}
+
 fn encoder_round_trip<E: Encoder>(encoder: E) {
-    let mut state = 0x1234_5678u32;
-    let base: Vec<u8> = (0..8192)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        })
-        .collect();
+    let base = lcg_bytes(8192, 0x1234_5678);
     let mut new = base.clone();
     new[4096..4916].fill(0x5a);
     let delta = encoder.encode(&new, &base);
