@@ -4,6 +4,10 @@ extern crate marline_scrub;
 use chunkfs::chunkers::{FastChunker, SizeParams};
 use chunkfs::hashers::Sha256Hasher;
 use chunkfs::FileSystem;
+use fastcdc::v2020::{
+    AVERAGE_MAX, AVERAGE_MIN, MAXIMUM_MAX, MAXIMUM_MIN, MINIMUM_MAX, MINIMUM_MIN,
+};
+use marline_cli::parse_marline_cli;
 #[cfg(feature = "runtime-metrics")]
 use marline_metrics::{MetricsRecorder, Stage};
 use marline_scrub::{clusterer, decoder};
@@ -23,7 +27,38 @@ struct Measurement {
     total_time_ms: u128,
 }
 
+fn chunk_sizes(min: usize, avg: usize, max: usize) -> io::Result<SizeParams> {
+    for (flag, size, lower, upper) in [
+        ("--cdc-min", min, MINIMUM_MIN, MINIMUM_MAX),
+        ("--cdc-avg", avg, AVERAGE_MIN, AVERAGE_MAX),
+        ("--cdc-max", max, MAXIMUM_MIN, MAXIMUM_MAX),
+    ] {
+        if !(lower as usize..=upper as usize).contains(&size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{flag} must be between {lower} and {upper} bytes (got {size})"),
+            ));
+        }
+    }
+
+    if min > avg || avg > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chunk sizes must satisfy --cdc-min <= --cdc-avg <= --cdc-max",
+        ));
+    }
+
+    Ok(SizeParams::new(min, avg, max))
+}
+
 fn main() -> io::Result<()> {
+    let cli = parse_marline_cli();
+    let chunk_size = chunk_sizes(cli.cdc_min, cli.cdc_avg, cli.cdc_max)?;
+    let sketch_config =
+        SpeedSketchConfig::new(cli.feature_popcount, cli.bloom_popcount, cli.mask_seed)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let zstd_deltas = !cli.no_zstd;
+
     // let data = fs::read("/home/alexei/Work/chunkfs_eunner/src/files/kernels.tar")?;
     let data = vec![0u8; 10 * 1024 * 1024];
     let num_iterations = 1;
@@ -43,19 +78,17 @@ fn main() -> io::Result<()> {
         let total_metrics_enabled = metrics.is_enabled(Stage::PipelineTotal);
         let total_start = Instant::now();
 
-        let chunk_size = SizeParams::new(4 * 1024, 8 * 1024, 64 * 1024);
-
         let scrubber = SBCScrubber::new_speedsketch(
-            SpeedSketchConfig::default(),
+            sketch_config.clone(),
             clusterer::EqClusterer::new(0),
-            false,
+            zstd_deltas,
         );
         #[cfg(feature = "runtime-metrics")]
         let scrubber = scrubber.with_metrics(metrics.clone());
 
         let mut fs = FileSystem::new_with_scrubber(
             HashMap::default(),
-            SBCMap::new(decoder::GdeltaDecoder::new(false)),
+            SBCMap::new(decoder::GdeltaDecoder::new(zstd_deltas)),
             Box::new(scrubber),
             Sha256Hasher::default(),
         );
@@ -153,6 +186,37 @@ fn main() -> io::Result<()> {
 
     println!("\nAll measurements completed and saved to measurements_2.csv");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chunk_sizes_accept_fastcdc_boundaries() {
+        for (min, avg, max) in [
+            (MINIMUM_MIN, AVERAGE_MIN, MAXIMUM_MIN),
+            (MINIMUM_MAX, AVERAGE_MAX, MAXIMUM_MAX),
+            (4096, 4096, 4096),
+        ] {
+            let (min, avg, max) = (min as usize, avg as usize, max as usize);
+            assert_eq!(chunk_sizes(min, avg, max).unwrap(), SizeParams { min, avg, max });
+        }
+    }
+
+    #[test]
+    fn test_chunk_sizes_reject_invalid_bounds_and_order() {
+        for (min, avg, max) in [
+            ((MINIMUM_MIN - 1) as usize, 4096, 8192),
+            (64, (AVERAGE_MIN - 1) as usize, 8192),
+            (64, 256, (MAXIMUM_MIN - 1) as usize),
+            (4096, 8192, (MAXIMUM_MAX + 1) as usize),
+            (8192, 4096, 16384),
+            (4096, 16384, 8192),
+        ] {
+            assert_eq!(chunk_sizes(min, avg, max).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 }
 
 #[cfg(feature = "runtime-metrics")]

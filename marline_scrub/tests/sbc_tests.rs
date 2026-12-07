@@ -41,13 +41,14 @@ mod test {
 
     #[test]
     fn test_data_recovery_gdelta() {
+        let config = SpeedSketchConfig::new(8, 5, 12345).unwrap();
         let mut fs = FileSystem::new_with_scrubber(
             HashMap::default(),
             SBCMap::new(GdeltaDecoder::default()),
             Box::new(SBCScrubber::new(
                 marline_sketcher::AronovichHasher,
                 clusterer::GraphClusterer::default(),
-                GdeltaEncoder::default(),
+                GdeltaEncoder::with_sketch_config(false, config),
             )),
             Sha256Hasher::default(),
         );
@@ -60,13 +61,14 @@ mod test {
 
         let handle = fs.open_file("file", SuperChunker::default()).unwrap();
         let read = fs.read_file_complete(&handle).unwrap();
-        assert_eq!(read, data);
+        assert!(read == data, "recovered data differs from the original");
     }
 
     #[cfg(feature = "runtime-metrics")]
     #[test]
     fn scrubber_records_enabled_stage_metrics() {
         let metrics = MetricsRecorder::enabled_all();
+        let config = SpeedSketchConfig::new(8, 5, 12345).unwrap();
         let mut fs = FileSystem::new_with_scrubber(
             HashMap::default(),
             SBCMap::new(GdeltaDecoder::default()),
@@ -74,7 +76,7 @@ mod test {
                 SBCScrubber::new(
                     marline_sketcher::AronovichHasher,
                     clusterer::GraphClusterer::default(),
-                    GdeltaEncoder::default(),
+                    GdeltaEncoder::with_sketch_config(false, config),
                 )
                 .with_metrics(metrics.clone()),
             ),
@@ -99,13 +101,26 @@ mod test {
 
     #[test]
     fn test_data_recovery_speedsketch_custom_masks() {
+        check_speedsketch_round_trip(false);
+    }
+
+    #[test]
+    fn test_data_recovery_speedsketch_with_zstd() {
+        check_speedsketch_round_trip(true);
+    }
+
+    fn check_speedsketch_round_trip(zstd_deltas: bool) {
         const AVG_CHUNK_SIZE: usize = 4096;
 
         let config = SpeedSketchConfig::uniform(7, 99).unwrap();
         let mut fs = FileSystem::new_with_scrubber(
             HashMap::default(),
-            SBCMap::new(GdeltaDecoder::default()),
-            Box::new(SBCScrubber::new_speedsketch(config, clusterer::EqClusterer::new(0), false)),
+            SBCMap::new(GdeltaDecoder::new(zstd_deltas)),
+            Box::new(SBCScrubber::new_speedsketch(
+                config,
+                clusterer::EqClusterer::new(0),
+                zstd_deltas,
+            )),
             Sha256Hasher::default(),
         );
         let base: Vec<u8> = (0..=u8::MAX).cycle().take(AVG_CHUNK_SIZE).collect();

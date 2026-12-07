@@ -210,19 +210,22 @@ impl<D: Decoder, Hash: SBCHash> IterableDatabase<SBCKey<Hash>, Vec<u8>> for SBCM
 /// use chunkfs::FileSystem;
 /// use marline_scrub::{SBCMap, SBCScrubber};
 /// use marline_scrub::{decoder, encoder, clusterer};
+/// use marline_sketcher::SpeedSketchConfig;
 /// use std::collections::HashMap;
 /// use std::io;
 ///
 /// fn main() -> io::Result<()> {
 ///     let data = vec![10; 1024 * 1024];
 ///     let chunk_size = SizeParams::new(2 * 1024, 8 * 1024, 16 * 1024);
+///     let masks = SpeedSketchConfig::new(8, 5, 12345)
+///         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 ///     let mut fs = FileSystem::new_with_scrubber(
 ///         HashMap::default(),
 ///         SBCMap::new(decoder::GdeltaDecoder::default()),
 ///         Box::new(SBCScrubber::new(
 ///             marline_sketcher::AronovichHasher,
 ///             clusterer::GraphClusterer::default(),
-///             encoder::GdeltaEncoder::default(),
+///             encoder::GdeltaEncoder::with_sketch_config(false, masks),
 ///         )),
 ///         Sha256Hasher::default(),
 ///     );

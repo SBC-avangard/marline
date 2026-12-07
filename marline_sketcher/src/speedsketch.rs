@@ -28,15 +28,6 @@ pub const CLASS_NUM: usize = 64;
 
 const CLASS_MASK: u64 = CLASS_NUM as u64 - 1;
 
-/// Feature-class mask popcount selected for the default configuration.
-pub const DEFAULT_FEATURE_POPCOUNT: u32 = 8;
-
-/// Bloom-class mask popcount selected for the default configuration.
-pub const DEFAULT_BLOOM_POPCOUNT: u32 = 5;
-
-/// Seed selected for the default mask configuration.
-pub const DEFAULT_MASK_SEED: u64 = 12345;
-
 /// Number of low bits used to select the fingerprint class.
 const CLASS_BITS: u32 = CLASS_NUM.trailing_zeros();
 
@@ -130,9 +121,6 @@ impl MaskSet {
 ///
 /// A configuration is a pair of mask popcounts and a seed. The corresponding mask set is
 /// generated once when the configuration is created and is then reused for every chunk.
-///
-/// The default configuration is `feature_popcount = 8`, `bloom_popcount = 5`,
-/// `seed = 12345`, selected for FastCDC with 4/8/64 KiB minimum/average/maximum chunk sizes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeedSketchConfig {
     feature_popcount: u32,
@@ -187,13 +175,6 @@ impl SpeedSketchConfig {
     /// Stable identifier of this configuration.
     pub fn id(&self) -> u64 {
         self.id
-    }
-}
-
-impl Default for SpeedSketchConfig {
-    fn default() -> Self {
-        SpeedSketchConfig::new(DEFAULT_FEATURE_POPCOUNT, DEFAULT_BLOOM_POPCOUNT, DEFAULT_MASK_SEED)
-            .expect("default SpeedSketch configuration is valid")
     }
 }
 
@@ -443,29 +424,24 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    fn experiment_config() -> SpeedSketchConfig {
+        SpeedSketchConfig::new(8, 5, 12345).unwrap()
+    }
+
     #[test]
-    fn default_config_matches_experiment() {
-        let default = SpeedSketchConfig::default();
-        assert_eq!(default.feature_popcount(), DEFAULT_FEATURE_POPCOUNT);
-        assert_eq!(default.bloom_popcount(), DEFAULT_BLOOM_POPCOUNT);
-        assert_eq!(default.seed(), DEFAULT_MASK_SEED);
-        assert_eq!(
-            default,
-            SpeedSketchConfig::asymmetric(
-                DEFAULT_FEATURE_POPCOUNT,
-                DEFAULT_BLOOM_POPCOUNT,
-                DEFAULT_MASK_SEED
-            )
-            .unwrap()
-        );
-        assert_eq!(default.id(), 0xf22df301964ee3a5);
+    fn test_experiment_config_is_stable() {
+        let config = experiment_config();
+        assert_eq!(config.feature_popcount(), 8);
+        assert_eq!(config.bloom_popcount(), 5);
+        assert_eq!(config.seed(), 12345);
+        assert_eq!(config.id(), 0xf22df301964ee3a5);
 
-        let popcounts = default.masks().popcounts();
-        assert!(popcounts[..CLASS_NUM / 2].iter().all(|&p| p == DEFAULT_FEATURE_POPCOUNT));
-        assert!(popcounts[CLASS_NUM / 2..].iter().all(|&p| p == DEFAULT_BLOOM_POPCOUNT));
+        let popcounts = config.masks().popcounts();
+        assert_eq!(&popcounts[..CLASS_NUM / 2], &[8; CLASS_NUM / 2]);
+        assert_eq!(&popcounts[CLASS_NUM / 2..], &[5; CLASS_NUM / 2]);
 
-        let unique: HashSet<&u64> = default.masks().masks().iter().collect();
-        assert_eq!(unique.len(), CLASS_NUM, "default configuration contains duplicate masks");
+        let unique: HashSet<&u64> = config.masks().masks().iter().collect();
+        assert_eq!(unique.len(), CLASS_NUM, "experiment configuration contains duplicate masks");
     }
 
     #[test]
@@ -496,12 +472,11 @@ mod tests {
     #[test]
     fn hashes_with_different_configs_are_not_equal() {
         let data = pattern(4096);
-        let default =
-            SpeedSketchHasher::with_config(SpeedSketchConfig::default()).calculate_hash(&data);
+        let reference = SpeedSketchHasher::with_config(experiment_config()).calculate_hash(&data);
         let other = SpeedSketchHasher::with_config(SpeedSketchConfig::uniform(8, 1).unwrap())
             .calculate_hash(&data);
-        assert_ne!(default, other);
-        assert_ne!(default.config_id, other.config_id);
+        assert_ne!(reference, other);
+        assert_ne!(reference.config_id, other.config_id);
     }
 
     #[test]
@@ -528,14 +503,14 @@ mod tests {
 
     #[test]
     fn sketch_of_empty_and_subword_chunks_is_zero() {
-        let config = SpeedSketchConfig::default();
+        let config = experiment_config();
         assert_eq!(sketch_with(&[], config.masks()), 0);
         assert_eq!(sketch_with(&[0u8; WORD_SIZE - 1], config.masks()), 0);
     }
 
     #[test]
     fn sketch_of_word_sized_chunk_is_single_word_contribution() {
-        let config = SpeedSketchConfig::default();
+        let config = experiment_config();
         let data = [42u8; WORD_SIZE];
         let mut fp = 0u64;
         for &byte in &data {
@@ -547,7 +522,7 @@ mod tests {
 
     #[test]
     fn sketch_is_deterministic() {
-        let config = SpeedSketchConfig::default();
+        let config = experiment_config();
         let data = pattern(4096);
         assert_eq!(sketch_with(&data, config.masks()), sketch_with(&data.clone(), config.masks()));
     }
@@ -556,7 +531,7 @@ mod tests {
     fn sketch_of_identical_bytes_collapses_to_one_class() {
         // A constant chunk has the same fingerprint in every window, so the sketch can hold
         // at most the single class bit of that fingerprint.
-        let config = SpeedSketchConfig::default();
+        let config = experiment_config();
         for byte in [0u8, 1, 0x41, 0xff] {
             let data = vec![byte; 4096];
             let s = sketch_with(&data, config.masks());
@@ -566,7 +541,7 @@ mod tests {
 
     #[test]
     fn single_byte_change_keeps_shared_class_bits() {
-        let config = SpeedSketchConfig::default();
+        let config = experiment_config();
         let base = pattern(4096);
         let mut changed = base.clone();
         changed[1234] ^= 0xff;

@@ -1,6 +1,7 @@
 use crate::decoder::Decoder;
 use crate::encoder::{
-    count_delta_chunks_with_hash, encode_insert_instruction, get_parent_data, Encoder,
+    count_delta_chunks_with_hash, encode_copy_instruction, encode_insert_instruction,
+    get_parent_data, Encoder,
 };
 use crate::sbc_scrubber::ClusterPoint;
 use crate::{ChunkType, SBCHash, SBCKey, SBCMap};
@@ -11,6 +12,9 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zstd::stream;
+
+// The high bit of the three-byte length distinguishes INSERT from COPY.
+const MAX_INSTRUCTION_LEN: usize = (1 << 23) - 1;
 
 pub struct GdeltaEncoder {
     zstd_flag: bool,
@@ -26,17 +30,7 @@ struct BaseChunk<'a, Hash: SBCHash> {
     sketch: u64,
 }
 
-impl Default for GdeltaEncoder {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
 impl GdeltaEncoder {
-    pub fn new(zstd_flag: bool) -> Self {
-        Self::with_sketch_config(zstd_flag, SpeedSketchConfig::default())
-    }
-
     /// Creates an encoder that uses the same sketch masks as the hasher that produced the
     /// chunk hashes.
     pub fn with_sketch_config(zstd_flag: bool, sketch_config: SpeedSketchConfig) -> Self {
@@ -90,21 +84,14 @@ impl GdeltaEncoder {
                     }
 
                     if equal_part_len >= word_size {
-                        //Insert instruction
-                        let insert_data_len: usize = j - anchor;
-                        if insert_data_len > 0 {
-                            let insert_data = &chunk_data[anchor..(anchor + insert_data_len)];
-                            let insert_instruction = &mut insert_data_len.to_ne_bytes()[..3];
-                            insert_instruction[2] += 1 << 7;
-                            delta_code.extend_from_slice(insert_instruction);
-                            delta_code.extend_from_slice(insert_data);
+                        for insert_data in chunk_data[anchor..j].chunks(MAX_INSTRUCTION_LEN) {
+                            encode_insert_instruction(insert_data, &mut delta_code);
                         }
 
-                        // Copy instruction
-                        let copy_instruction_len = &equal_part_len.to_ne_bytes()[..3];
-                        let copy_instruction_offset = &offset.to_ne_bytes()[..3];
-                        delta_code.extend_from_slice(copy_instruction_len);
-                        delta_code.extend_from_slice(copy_instruction_offset);
+                        for copied in (0..equal_part_len).step_by(MAX_INSTRUCTION_LEN) {
+                            let len = (equal_part_len - copied).min(MAX_INSTRUCTION_LEN);
+                            encode_copy_instruction(len, offset + copied, &mut delta_code);
+                        }
 
                         anchor = j + equal_part_len;
                         j = anchor - 1; // Update j to skip the matched part
@@ -118,12 +105,9 @@ impl GdeltaEncoder {
             }
 
             if j >= chunk_data.len() - word_size {
-                let insert_data_len: usize = chunk_data.len() - anchor;
-                let insert_data = &chunk_data[anchor..(anchor + insert_data_len)];
-                let insert_instruction = &mut insert_data_len.to_ne_bytes()[..3];
-                insert_instruction[2] += 1 << 7;
-                delta_code.extend_from_slice(insert_instruction);
-                delta_code.extend_from_slice(insert_data);
+                for insert_data in chunk_data[anchor..].chunks(MAX_INSTRUCTION_LEN) {
+                    encode_insert_instruction(insert_data, &mut delta_code);
+                }
             }
             j += 1
         }
@@ -170,7 +154,7 @@ impl GdeltaEncoder {
             },
         };
         if self.zstd_flag {
-            delta_code = stream::encode_all(delta_code.as_slice(), 0).unwrap();
+            delta_code = stream::encode_all(delta_code.as_slice(), 3).unwrap();
         }
         let processed_data = delta_code.len();
         let _ = target_map_lock.insert(sbc_hash.clone(), delta_code);
@@ -249,7 +233,8 @@ impl Encoder for GdeltaEncoder {
 }
 
 impl GdeltaEncoder {
-    pub fn encode_data(&self, new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
+    /// Encodes a chunk against a base without sketch filtering.
+    pub fn encode_data(new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
         let word_size: usize = 16;
         if new_chunk.len() < word_size || base_chunk.len() < word_size {
             return new_chunk.to_vec();
@@ -331,8 +316,8 @@ impl GdeltaEncoder {
         delta_code
     }
 
+    /// Encodes a chunk using an existing fingerprint table for the base.
     pub fn encode_data_with_manifest(
-        &self,
         new_chunk: &[u8],
         base_chunk: &[u8],
         manifest: &HashMap<u64, u32>,
@@ -456,7 +441,7 @@ mod tests {
     }
 
     fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
-        let config = SpeedSketchConfig::default();
+        let config = SpeedSketchConfig::new(8, 5, 12345).unwrap();
         let base_chunk = build_base(base, SpeedSketchHash::new_with_u32(0), &config);
         GdeltaEncoder::delta_code(new, &base_chunk, speedsketch::sketch_with(new, config.masks()))
     }
@@ -488,7 +473,7 @@ mod tests {
         let new = b"short".to_vec();
         let delta = encode(&base, &new);
         assert_eq!(count_copies(&delta), 0, "a sub-word chunk has no fingerprint to copy");
-        assert_eq!(decode(&base, &delta), new);
+        assert!(decode(&base, &delta) == new);
     }
 
     #[test]
@@ -497,7 +482,7 @@ mod tests {
         let new = base[..speedsketch::WORD_SIZE].to_vec();
         let delta = encode(&base, &new);
         assert_eq!(count_copies(&delta), 1, "the identical word must be copied, not inserted");
-        assert_eq!(decode(&base, &delta), new);
+        assert!(decode(&base, &delta) == new);
     }
 
     #[test]
@@ -507,7 +492,7 @@ mod tests {
         new[100] ^= 0xff;
         let delta = encode(&base, &new);
         assert!(count_copies(&delta) > 0, "the untouched prefix must be copied");
-        assert_eq!(decode(&base, &delta), new);
+        assert!(decode(&base, &delta) == new);
     }
 
     #[test]
@@ -517,7 +502,38 @@ mod tests {
         new.extend_from_slice(b"appended-tail-bytes");
         let delta = encode(&base, &new);
         assert!(count_copies(&delta) > 0, "the unchanged head must be copied");
-        assert_eq!(decode(&base, &delta), new);
+        assert!(decode(&base, &delta) == new);
+    }
+
+    #[test]
+    fn test_roundtrip_large_copy() {
+        let data = pattern(MAX_INSTRUCTION_LEN + 18, 7);
+        let fp = data[..speedsketch::WORD_SIZE].iter().copied().fold(0, speedsketch::fp_step);
+        let mask_bts = data.len().ilog2();
+        let base = BaseChunk {
+            data: &data,
+            sbc_hash: SpeedSketchHash::new_with_u32(0),
+            word_hash_offsets: HashMap::from([(fp >> (64 - mask_bts), 0)]),
+            sketch: 0,
+        };
+        let delta = GdeltaEncoder::delta_code(&data, &base, 0);
+        assert_eq!(count_copies(&delta), 2);
+        assert!(decode(&data, &delta) == data);
+    }
+
+    #[test]
+    fn test_roundtrip_large_insert() {
+        let data = pattern(MAX_INSTRUCTION_LEN + 18, 7);
+        let base = BaseChunk {
+            data: &[],
+            sbc_hash: SpeedSketchHash::new_with_u32(0),
+            word_hash_offsets: HashMap::new(),
+            sketch: 0,
+        };
+        let delta = GdeltaEncoder::delta_code(&data, &base, u64::MAX);
+        assert_eq!(delta.len(), data.len() + 6);
+        assert_eq!(count_copies(&delta), 0);
+        assert!(decode(&[], &delta) == data);
     }
 
     #[test]
@@ -535,8 +551,8 @@ mod tests {
         assert_eq!(delta[2] & 0x80, 0x80, "the word must fall through to an INSERT");
         let insert_len = u32::from_ne_bytes([delta[0], delta[1], delta[2] & 0x7f, 0]) as usize;
         assert_eq!(insert_len, new.len());
-        assert_eq!(&delta[3..], new.as_slice());
-        assert_eq!(decode(&[], &delta), new);
+        assert!(delta[3..] == new);
+        assert!(decode(&[], &delta) == new);
     }
 
     #[test]
@@ -565,7 +581,7 @@ mod tests {
         assert_ne!(stored_key.hash, requested_parent_hash, "an occupied key must be shifted");
         assert_eq!(stored_key.hash, requested_parent_hash.next_hash());
 
-        let config = SpeedSketchConfig::default();
+        let config = SpeedSketchConfig::new(8, 5, 12345).unwrap();
         let base = build_base(parent.as_slice(), stored_key.hash.clone(), &config);
         let delta = GdeltaEncoder::delta_code(
             child.as_slice(),
@@ -578,6 +594,6 @@ mod tests {
             chunk_type: ChunkType::Delta { parent_hash: stored_key.hash.clone(), number: 0 },
         };
         map.insert(child_key.clone(), delta).unwrap();
-        assert_eq!(map.get(&child_key).unwrap(), child);
+        assert!(map.get(&child_key).unwrap() == child);
     }
 }

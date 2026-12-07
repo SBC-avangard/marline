@@ -324,6 +324,7 @@ mod tests {
     use chunkfs::chunkers::{SizeParams, SuperChunker};
     use chunkfs::hashers::Sha256Hasher;
     use chunkfs::{FileSystem, ScrubMeasurements};
+    use marline_sketcher::SpeedSketchConfig;
 
     fn generate_test_data() -> Vec<u8> {
         const TEST_DATA_SIZE: usize = 32000;
@@ -332,6 +333,7 @@ mod tests {
 
     fn create_scrub_report(data: Vec<u8>) -> ScrubMeasurements {
         let chunk_size = SizeParams::new(2 * 1024, 8 * 1024, 16 * 1024);
+        let config = SpeedSketchConfig::new(8, 5, 12345).unwrap();
 
         let mut fs = FileSystem::new_with_scrubber(
             HashMap::default(),
@@ -339,7 +341,7 @@ mod tests {
             Box::new(SBCScrubber::new(
                 marline_sketcher::AronovichHasher,
                 GraphClusterer::default(),
-                encoder::GdeltaEncoder::new(false),
+                encoder::GdeltaEncoder::with_sketch_config(false, config),
             )),
             Sha256Hasher::default(),
         );
