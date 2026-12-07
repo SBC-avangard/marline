@@ -999,44 +999,47 @@ mod tests {
         for &(min_size, avg_size, max_size) in
             &[(512usize, 1024, 2048), (4096, 8192, 16384), (131072, 262144, 524288)]
         {
-            let mut slice = FastCDC::new(&data, min_size, avg_size, max_size);
-            let mut stream = StreamCDC::new(&data[..], min_size, avg_size, max_size);
-            // End of the last compared chunk, reported if one chunker stops early.
+            // End of the last compared pair. `zip` stops at the shorter iterator, so
+            // reaching `data.len()` proves neither chunker stopped early; extra stream
+            // chunks are checked after the loop.
             let mut compared_end = 0;
             // Guards against the stream chunker returning placeholder features.
             let mut has_nonzero = false;
 
-            loop {
-                match (slice.next(), stream.next()) {
-                    (None, None) => break,
-                    (Some((slice_chunk, slice_feat)), Some(stream_result)) => {
-                        let (stream_chunk, stream_feat) = stream_result.unwrap();
-                        let offset = slice_chunk.offset;
-                        assert_eq!(
-                            offset as u64, stream_chunk.offset,
-                            "offset mismatch at offset {offset} (min={min_size})"
-                        );
-                        assert_eq!(
-                            slice_chunk.length, stream_chunk.length,
-                            "length mismatch at offset {offset} (min={min_size})"
-                        );
-                        assert!(
-                            slice_feat == stream_feat,
-                            "stream features differ from slice at offset {offset} (min={min_size})"
-                        );
-                        assert!(
-                            stream_feat == collect_raw_features(&stream_chunk.data, min_size),
-                            "stream features differ from two-pass at offset {offset} (min={min_size})"
-                        );
-                        has_nonzero |= stream_feat != [0u32; 12];
-                        compared_end = offset + slice_chunk.length;
-                    }
-                    _ => panic!(
-                        "slice and stream chunk counts differ after offset {compared_end} (min={min_size})"
-                    ),
-                }
+            let slice = FastCDC::new(&data, min_size, avg_size, max_size);
+            let mut stream = StreamCDC::new(&data[..], min_size, avg_size, max_size);
+            for ((slice_chunk, slice_feat), stream_result) in slice.zip(stream.by_ref()) {
+                let (stream_chunk, stream_feat) = stream_result.unwrap();
+                let offset = slice_chunk.offset;
+                assert_eq!(
+                    offset as u64, stream_chunk.offset,
+                    "offset mismatch at offset {offset} (min={min_size})"
+                );
+                assert_eq!(
+                    slice_chunk.length, stream_chunk.length,
+                    "length mismatch at offset {offset} (min={min_size})"
+                );
+                assert!(
+                    slice_feat == stream_feat,
+                    "stream features differ from slice at offset {offset} (min={min_size})"
+                );
+                assert!(
+                    stream_feat == collect_raw_features(&stream_chunk.data, min_size),
+                    "stream features differ from two-pass at offset {offset} (min={min_size})"
+                );
+                has_nonzero |= stream_feat != [0u32; 12];
+                compared_end = offset + slice_chunk.length;
             }
 
+            assert_eq!(
+                compared_end,
+                data.len(),
+                "slice and stream chunks do not cover the whole input (min={min_size})"
+            );
+            assert!(
+                stream.next().is_none(),
+                "stream yielded extra chunks after the slice ended (min={min_size})"
+            );
             assert!(has_nonzero, "stream features must not all be zero (min={min_size})");
         }
     }
