@@ -205,7 +205,10 @@ mod tests {
         let stored = online.bytes_stored();
         online.write(&replacement).unwrap();
         assert_eq!(online.bytes_stored() - stored, replacement.len());
-        assert_eq!(online.bases[&feature], *blake3::hash(&replacement).as_bytes());
+        assert!(
+            online.bases[&feature] == *blake3::hash(&replacement).as_bytes(),
+            "replacement must become the base for this feature"
+        );
         assert!(
             online.get_chunk(child_fingerprint.as_bytes()).unwrap() == child,
             "recovered data differs"

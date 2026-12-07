@@ -559,7 +559,7 @@ mod tests {
         let delta = GdeltaEncoder::delta_code(&new, &empty_base, u64::MAX);
 
         assert_eq!(count_copies(&delta), 0, "a cleared class bit must skip every lookup");
-        assert_eq!(delta[2] & 0x80, 0x80, "the word must fall through to an INSERT");
+        assert!(delta[2] & 0x80 != 0, "the word must fall through to an INSERT");
         let insert_len = u32::from_ne_bytes([delta[0], delta[1], delta[2] & 0x7f, 0]) as usize;
         assert_eq!(insert_len, new.len());
         assert!(delta[3..] == new);

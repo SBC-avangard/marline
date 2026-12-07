@@ -45,7 +45,7 @@ fn test_matching_feature_stores_a_smaller_lossless_delta() {
     let base = sample_data(4 * 1024);
     let mut target = base.clone();
     target[2048] ^= 1;
-    assert_ne!(blake3::hash(&base), blake3::hash(&target));
+    assert!(blake3::hash(&base) != blake3::hash(&target), "chunk fingerprints must differ");
 
     for config in
         [SpeedSketchConfig::new(8, 5, 12345).unwrap(), SpeedSketchConfig::new(8, 6, 99).unwrap()]

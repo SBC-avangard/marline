@@ -97,8 +97,10 @@ cargo run --bin marline --verbose --release -- \
   with tests in this style.
 - **Integration tests** live in `tests/` at the crate root and exercise the public API:
   `marline_scrub/tests/{gdelta_tests,sbc_tests}.rs`, `marline_palantir/tests/palantir_pipeline_tests.rs`.
-- **Raw bytes**: compare byte buffers with `assert!(actual == expected, "recovered data differs")`.
-  `assert_eq!` can dump both buffers on failure. Use it for lengths, counters, and metadata.
+- **Raw bytes**: use `assert!(actual == expected, "recovered data differs")` for equality and
+  `assert!(actual != expected, "byte sequences must differ")` for inequality. This applies to byte
+  slices, vectors, arrays, encoded deltas, and byte-array fingerprints. Keep byte contents out of
+  failure messages. Use `assert_eq!` and `assert_ne!` for lengths, counters, and semantic metadata.
 - **Benchmarks**: criterion in `benches/` (`marline_index/benches/throughput.rs` with `harness = false`); data
   format is part of the benchmark, so keep them runnable with `cargo bench -p marline_index`.
 - CI runs `cargo test --verbose` on every push.
