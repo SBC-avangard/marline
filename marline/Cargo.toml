@@ -12,6 +12,8 @@ marline_scrub = { path = "../marline_scrub", default-features = false }
 marline_sketcher = { path = "../marline_sketcher" }
 chunkfs = { git = "https://github.com/Piletskii-Oleg/chunkfs.git", features = ["chunkers", "hashers"]}
 
+[dev-dependencies]
+tempfile.workspace = true
 
 [profile.release]
 debug = true
