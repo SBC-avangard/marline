@@ -59,12 +59,21 @@ impl SpeedSketchOnline {
     /// Creates an empty store with optional Zstd compression for Gdelta instructions.
     /// The same setting is used to recover deltas. Full chunks are stored as raw bytes.
     pub fn with_config_and_zstd(config: SpeedSketchConfig, zstd_deltas: bool) -> Self {
+        let chunker =
+            FastChunker::new(SizeParams::new(MIN_CHUNK_SIZE, AVG_CHUNK_SIZE, MAX_CHUNK_SIZE));
+        Self::with_chunker(chunker, config, zstd_deltas)
+    }
+
+    /// Creates an empty store with a configured FastCDC chunker and SpeedSketch masks.
+    ///
+    /// With `zstd_deltas` enabled, Gdelta instructions are compressed with Zstd level 3.
+    pub fn with_chunker(
+        chunker: FastChunker,
+        config: SpeedSketchConfig,
+        zstd_deltas: bool,
+    ) -> Self {
         Self {
-            chunker: FastChunker::new(SizeParams::new(
-                MIN_CHUNK_SIZE,
-                AVG_CHUNK_SIZE,
-                MAX_CHUNK_SIZE,
-            )),
+            chunker,
             hasher: SpeedSketchHasher::with_config(config.clone()),
             encoder: GdeltaEncoder::with_sketch_config(zstd_deltas, config),
             zstd_deltas,

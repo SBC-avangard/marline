@@ -5,7 +5,7 @@ ChunkFS (public GitHub dependency). Build and run requirements: see README.md.
 
 ## 1. Repository layout and crate map
 
-- `marline` — example application and benchmark driver (`src/main.rs`), with required FastCDC and SpeedSketch
+- `marline` — file deduplication CLI (`src/main.rs`), with required FastCDC and SpeedSketch
   arguments documented in README.md
 - `marline_scrub` — core SBC pipeline: `SBCScrubber`, `SBCMap`, encoders (`GdeltaEncoder`, `XdeltaEncoder`,
   `ZdeltaEncoder`, `DdeltaEncoder`, `LevenshteinEncoder`), decoders, clusterers (`GraphClusterer`, `EqClusterer`)
@@ -14,7 +14,7 @@ ChunkFS (public GitHub dependency). Build and run requirements: see README.md.
 - `marline_delta` — delta-encoding utilities shared by the other crates
 - `marline_palantir` — Palantir pipeline: lifecycle tiers, super-feature generator, FP/SF tables, storage backends
   (mock RocksDB), metadata manager; binaries `palantir_backup_bench`, `palantir_metrics`
-- `marline_cli` — clap-only command-line arguments for the Marline and Palantir benchmarks
+- `marline_cli` — clap-only command-line arguments for Marline and the Palantir benchmark
 - `marline_index` — sketch-based similarity search index: `SketchIndexApi` trait, `InvertedSketchIndex`,
   `HeuristicInvertedSketchIndex`, `IndexStorage` storage trait; criterion bench `benches/throughput.rs` (harness=false)
 
@@ -64,7 +64,7 @@ cargo build --all-features --verbose
 cargo test --verbose
 cargo run --bin marline --verbose --release -- \
   --cdc-min 4096 --cdc-avg 8192 --cdc-max 65536 \
-  --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345
+  --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345 README.md
 ```
 
 ## 4. Code conventions

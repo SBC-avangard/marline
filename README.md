@@ -109,14 +109,13 @@ Similarity detection and hashing:
 
 ### [`marline_online`](marline_online/)
 In-memory online deduplication with SpeedSketch. `SpeedSketchOnline` implements `OnlineSBC` using
-FastCDC (4/8/64 KiB), BLAKE3 fingerprints, and Gdelta. Each `write` deduplicates chunks against
-those already stored.
+FastCDC, BLAKE3 fingerprints, and Gdelta.
 
 ### [`marline_delta`](marline_delta/)
 Delta encoding utilities and shared components.
 
 ### [`marline`](marline/)
-Example applications and benchmarks.
+Command-line file deduplication with batch and online SpeedSketch modes.
 
 ## 🔧 Configuration
 
@@ -144,28 +143,31 @@ Example applications and benchmarks.
 | `OdessHasher`     | Advanced sketching | Fast |
 | `SpeedSketchHasher` | Mask-based sketching | Fast |
 
-### FastCDC and SpeedSketch benchmark
+### File deduplication with FastCDC and SpeedSketch
 
-The `marline` binary requires three FastCDC chunk sizes in bytes and three SpeedSketch mask
-parameters. Set `--cdc-min`, `--cdc-avg`, and `--cdc-max` in ascending order, with equal sizes
-allowed. Supply `--feature-popcount`, `--bloom-popcount`, and `--mask-seed` explicitly.
+The `marline` binary takes one or more file paths, three FastCDC chunk sizes in bytes, and
+three SpeedSketch mask parameters. Set `--cdc-min`, `--cdc-avg`, and `--cdc-max` in ascending
+order, with equal sizes allowed. Supply `--feature-popcount`, `--bloom-popcount`, and
+`--mask-seed` explicitly.
 
 Gdelta compresses delta instructions with Zstd level 3 by default. Use `--no-zstd` to store
 uncompressed deltas.
 
 Use SpeedSketch mask parameters tested with your FastCDC chunk sizes and representative input.
-Some valid masks can group many distinct chunks under the same feature. If more than 65,536
-deltas share a feature and a base chunk, Gdelta can reuse a delta number and overwrite a
-previously stored delta. When trying a new combination, verify that reading after scrubbing
-restores the original bytes.
+In batch mode, Gdelta can overwrite a stored delta if more than 65,536 deltas share a feature
+and a base chunk. When testing a new configuration, verify that scrubbing preserves the original bytes.
 
 For FastCDC with 4/8/64 KiB minimum/target average/maximum chunk sizes, the recommended mask
 parameters are `feature_popcount = 8`, `bloom_popcount = 5`, and `seed = 12345`.
 
+By default, the command writes all input files to an in-memory store and runs a batch scrub.
+Pass `--online` to deduplicate chunks as each file is written. Both modes process files in
+argument order, share the store within the run, and print deduplication results to the terminal.
+
 ```sh
-cargo run --release --bin marline -- \
+cargo run --release --bin marline -- --online \
   --cdc-min 4096 --cdc-avg 8192 --cdc-max 65536 \
-  --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345
+  --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345 first.bin second.bin
 ```
 
 ### SpeedSketch mask configuration from Rust
@@ -191,8 +193,6 @@ Marline is designed for high-performance scenarios:
 - **Parallel Processing**: Utilizes Rayon for multi-threaded operations
 - **Memory Efficient**: Optimized data structures for minimal overhead
 - **Zero-Copy**: Where possible, avoids unnecessary data copying
-
-Benchmarks show significant improvements in deduplication ratios compared to traditional CDC (Content-Defined Chunking) approaches.
 
 ## 🧪 Testing
 

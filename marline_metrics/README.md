@@ -33,7 +33,7 @@ default = []
 runtime-metrics = ["dep:marline_metrics", "marline_scrub/runtime-metrics"]
 ```
 
-Код приложения, использующий `MetricsRecorder` или `SBCScrubber::with_metrics`, также нужно оградить `#[cfg(feature = "runtime-metrics")]`, иначе он не соберётся при отключённом feature. Например, workspace-бинарник `marline` включает этот feature по умолчанию, но позволяет выключить его через `--no-default-features`.
+Код приложения, использующий `MetricsRecorder` или `SBCScrubber::with_metrics`, пометьте `#[cfg(feature = "runtime-metrics")]`, если этот feature опционален.
 
 ## 2. Добавить стадию
 
@@ -162,10 +162,6 @@ for metric in snapshot.stages() {
 
 `StageMetrics` предоставляет методы `count()`, `total()`, `average()`, `min()`, `max()` и приближённые `p50()`, `p90()`, `p99()`. Перцентили — верхние границы bucket-ов гистограммы с фиксированной памятью.
 
-При одном измерении приложение `marline` выводит его длительность в консоли, оставляет поля перцентилей пустыми в `stage_metrics.csv` и записывает в них `null` в `stage_metrics.json`.
-
 Batch сливает локальные агрегаты в recorder в `Drop`. Если snapshot нужен сразу после вызова, уничтожьте batch явно через `drop(batch)` до `snapshot()`. Snapshot содержит только стадии, для которых записано хотя бы одно измерение.
 
 `clear()` инвалидирует уже созданные batch: их локальные samples не попадут обратно в очищенный recorder. Batch, созданный после очистки, агрегирует данные как обычно.
-
-Чтобы собрать и запустить `marline` без инструментации, добавьте `--no-default-features` перед разделителем `--` в команде запуска бенчмарка. По умолчанию пакет `marline` включает `runtime-metrics`, а запись замеров включается переменной окружения `MARLINE_METRICS`. [Команда запуска бенчмарка](../README.md#fastcdc-and-speedsketch-benchmark)

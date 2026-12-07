@@ -17,6 +17,8 @@ use zstd::stream;
 
 // The high bit of the three-byte length distinguishes INSERT from COPY.
 const MAX_INSTRUCTION_LEN: usize = (1 << 23) - 1;
+// COPY offsets use all 24 bits, so the final byte may be at offset 2^24 - 1.
+const MAX_BASE_LEN: usize = 1 << 24;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Gdelta encoder that uses SpeedSketch to filter fingerprint table lookups.
@@ -76,8 +78,8 @@ impl GdeltaEncoder {
     ///
     /// # Errors
     ///
-    /// Returns an error for a mismatched mask configuration, for input lengths that exceed the
-    /// delta format's length or offset limits, or when zstd compression fails.
+    /// Returns an error for a mismatched mask configuration, when the base exceeds 16 MiB,
+    /// or when Zstd compression fails.
     pub fn encode_chunk_against(
         &self,
         chunk_data: &[u8],
@@ -85,8 +87,8 @@ impl GdeltaEncoder {
         base_data: &[u8],
         base_hash: &SpeedSketchHash,
     ) -> io::Result<Vec<u8>> {
-        if chunk_data.len() > MAX_INSTRUCTION_LEN || base_data.len() > 1 << 24 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk exceeds Gdelta limits"));
+        if base_data.len() > MAX_BASE_LEN {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "base exceeds Gdelta limits"));
         }
 
         let config_id = Some(self.sketch_config.id());
@@ -534,8 +536,17 @@ mod tests {
     #[test]
     fn test_roundtrip_large_insert() {
         let data = pattern(MAX_INSTRUCTION_LEN + 18, 7);
-        let base = BaseChunk { data: &[], word_hash_offsets: HashMap::new(), sketch: 0 };
-        let delta = GdeltaEncoder::delta_code(&data, &base, u64::MAX);
+        let config = SpeedSketchConfig::new(8, 5, 12345).unwrap();
+        let hasher = SpeedSketchHasher::with_config(config.clone());
+        let encoder = GdeltaEncoder::with_sketch_config(false, config);
+        let delta = encoder
+            .encode_chunk_against(
+                &data,
+                &hasher.calculate_hash(&data),
+                &[],
+                &hasher.calculate_hash(&[]),
+            )
+            .unwrap();
         assert_eq!(delta.len(), data.len() + 6);
         assert_eq!(count_copies(&delta), 0);
         assert!(decode(&[], &delta) == data);

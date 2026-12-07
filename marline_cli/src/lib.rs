@@ -1,4 +1,4 @@
-//! Command-line arguments for the Marline and Palantir benchmarks.
+//! Command-line arguments for Marline and the Palantir benchmark.
 
 use std::path::PathBuf;
 
@@ -99,8 +99,14 @@ pub fn parse_cli() -> Cli {
 
 /// Parsed arguments of the `marline` command.
 #[derive(Parser, Debug)]
-#[command(name = "marline", about = "Benchmark FastCDC and SpeedSketch deduplication")]
+#[command(name = "marline", about = "Deduplicate files with FastCDC and SpeedSketch")]
 pub struct MarlineCli {
+    /// Input files to process in order in the same in-memory store.
+    #[arg(required = true, value_name = "FILE")]
+    pub inputs: Vec<PathBuf>,
+    /// Run SpeedSketchOnline, which deduplicates data during each write.
+    #[arg(long)]
+    pub online: bool,
     /// Minimum FastCDC chunk size in bytes.
     #[arg(long)]
     pub cdc_min: usize,
@@ -143,7 +149,7 @@ mod tests {
     use super::*;
     use clap::error::ErrorKind;
 
-    const ARGS: [&str; 13] = [
+    const ARGS: [&str; 14] = [
         "marline",
         "--cdc-min",
         "4096",
@@ -157,18 +163,20 @@ mod tests {
         "6",
         "--mask-seed",
         "0x12",
+        "input.bin",
     ];
 
     #[test]
     fn test_marline_cli_parses_explicit_chunk_sizes_and_masks() {
         let cli = MarlineCli::try_parse_from(ARGS).unwrap();
+        assert_eq!(cli.inputs, [PathBuf::from("input.bin")]);
         assert_eq!((cli.cdc_min, cli.cdc_avg, cli.cdc_max), (4096, 16384, 131072));
         assert_eq!((cli.feature_popcount, cli.bloom_popcount, cli.mask_seed), (9, 6, 18));
     }
 
     #[test]
     fn test_marline_cli_requires_each_setting() {
-        for missing in (1..ARGS.len()).step_by(2) {
+        for missing in (1..ARGS.len() - 1).step_by(2) {
             let mut args = ARGS.to_vec();
             args.drain(missing..missing + 2);
             let err = MarlineCli::try_parse_from(args).unwrap_err();
@@ -177,8 +185,20 @@ mod tests {
     }
 
     #[test]
+    fn test_marline_cli_requires_input_files() {
+        let err = MarlineCli::try_parse_from(&ARGS[..ARGS.len() - 1]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
     fn test_marline_cli_enables_zstd_by_default() {
         assert!(!MarlineCli::try_parse_from(ARGS).unwrap().no_zstd);
         assert!(MarlineCli::try_parse_from(ARGS.into_iter().chain(["--no-zstd"])).unwrap().no_zstd);
+    }
+
+    #[test]
+    fn test_marline_cli_selects_online_mode_explicitly() {
+        assert!(!MarlineCli::try_parse_from(ARGS).unwrap().online);
+        assert!(MarlineCli::try_parse_from(ARGS.into_iter().chain(["--online"])).unwrap().online);
     }
 }
