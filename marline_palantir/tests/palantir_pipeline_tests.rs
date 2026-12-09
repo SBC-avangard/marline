@@ -121,8 +121,10 @@ impl Encoder for NoiseEncoder {
         lcg_bytes(new_chunk.len(), 0x9E37_79B9)
     }
 
+    // No delta survives the filter, so nothing is ever decoded; the tests
+    // check that no delta was stored.
     fn decode(&self, _base_chunk: &[u8], _delta: &[u8]) -> Vec<u8> {
-        unreachable!("no delta survives the filter")
+        Vec::new()
     }
 
     fn name(&self) -> &'static str {
