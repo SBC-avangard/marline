@@ -222,21 +222,20 @@ impl GdeltaEncoder {
     pub const WORD_SIZE: usize = 16;
 
     pub fn encode_data(&self, new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
-        let word_size: usize = Self::WORD_SIZE;
-        if new_chunk.len() < word_size || base_chunk.len() < word_size {
+        if new_chunk.len() < Self::WORD_SIZE || base_chunk.len() < Self::WORD_SIZE {
             return new_chunk.to_vec();
         }
-        let move_bts: usize = 64 / word_size;
+        let move_bts: usize = 64 / Self::WORD_SIZE;
         let mask_bts: usize = (base_chunk.len() as f64).log2() as usize;
         let mut word_hash_offsets: HashMap<u64, usize> = HashMap::with_capacity(base_chunk.len());
         let mut fp: u64 = 0;
 
-        for &byte in &base_chunk[..word_size - 1] {
+        for &byte in &base_chunk[..Self::WORD_SIZE - 1] {
             fp = (fp << move_bts).wrapping_add(gear(byte));
         }
 
-        for i in word_size..(base_chunk.len() - word_size + 1) {
-            fp = (fp << move_bts).wrapping_add(gear(base_chunk[i + word_size - 1]));
+        for i in Self::WORD_SIZE..(base_chunk.len() - Self::WORD_SIZE + 1) {
+            fp = (fp << move_bts).wrapping_add(gear(base_chunk[i + Self::WORD_SIZE - 1]));
             let word_hash: u64 = fp >> (64 - mask_bts);
             word_hash_offsets.insert(word_hash, i);
         }
@@ -245,13 +244,13 @@ impl GdeltaEncoder {
         let mut anchor: usize = 0;
         let mut fp = 0u64;
 
-        for &byte in &new_chunk[..word_size - 1] {
+        for &byte in &new_chunk[..Self::WORD_SIZE - 1] {
             fp = (fp << move_bts).wrapping_add(gear(byte));
         }
 
         let mut j = 0;
-        while j + word_size <= new_chunk.len() {
-            fp = (fp << move_bts).wrapping_add(gear(new_chunk[j + word_size - 1]));
+        while j + Self::WORD_SIZE <= new_chunk.len() {
+            fp = (fp << move_bts).wrapping_add(gear(new_chunk[j + Self::WORD_SIZE - 1]));
             let word_hash: u64 = fp >> (64 - mask_bts);
 
             if let Some(&offset) = word_hash_offsets.get(&word_hash) {
@@ -263,7 +262,7 @@ impl GdeltaEncoder {
                     equal_part_len += 1;
                 }
 
-                if equal_part_len >= word_size {
+                if equal_part_len >= Self::WORD_SIZE {
                     let insert_data_len = j - anchor;
                     if insert_data_len > 0 {
                         let insert_data = &new_chunk[anchor..(anchor + insert_data_len)];
@@ -280,15 +279,15 @@ impl GdeltaEncoder {
 
                     anchor = j + equal_part_len;
                     j = anchor - 1;
-                    if j < new_chunk.len() - word_size {
-                        for &byte in &new_chunk[anchor..anchor + word_size - 1] {
+                    if j < new_chunk.len() - Self::WORD_SIZE {
+                        for &byte in &new_chunk[anchor..anchor + Self::WORD_SIZE - 1] {
                             fp = (fp << move_bts).wrapping_add(gear(byte));
                         }
                     }
                 }
             }
 
-            if j >= new_chunk.len() - word_size {
+            if j >= new_chunk.len() - Self::WORD_SIZE {
                 let insert_data_len = new_chunk.len() - anchor;
                 let insert_data = &new_chunk[anchor..(anchor + insert_data_len)];
                 let mut insert_instruction = insert_data_len.to_ne_bytes();
@@ -312,24 +311,23 @@ impl GdeltaEncoder {
         let base_len = base_chunk.len();
 
         let new_len = new_chunk.len();
-        let word_size: usize = Self::WORD_SIZE;
-        if new_len < word_size || base_len < word_size {
+        if new_len < Self::WORD_SIZE || base_len < Self::WORD_SIZE {
             return new_chunk.to_vec();
         }
-        let move_bts: usize = 64 / word_size;
+        let move_bts: usize = 64 / Self::WORD_SIZE;
         let mask_bts: usize = (base_chunk.len() as f64).log2() as usize;
 
         let mut delta_code = Vec::new();
         let mut anchor: usize = 0;
         let mut fp = 0u64;
 
-        for &byte in &new_chunk[..word_size - 1] {
+        for &byte in &new_chunk[..Self::WORD_SIZE - 1] {
             fp = (fp << move_bts).wrapping_add(gear(byte));
         }
 
         let mut j = 0;
-        while j + word_size <= new_len {
-            fp = (fp << move_bts).wrapping_add(gear(new_chunk[j + word_size - 1]));
+        while j + Self::WORD_SIZE <= new_len {
+            fp = (fp << move_bts).wrapping_add(gear(new_chunk[j + Self::WORD_SIZE - 1]));
             let word_hash: u64 = fp >> (64 - mask_bts);
 
             if let Some(&offset) = manifest.get(&(word_hash)) {
@@ -341,7 +339,7 @@ impl GdeltaEncoder {
                     equal_part_len += 1;
                 }
 
-                if equal_part_len >= word_size {
+                if equal_part_len >= Self::WORD_SIZE {
                     let insert_data_len = j - anchor;
                     if insert_data_len > 0 {
                         let insert_data = &new_chunk[anchor..(anchor + insert_data_len)];
@@ -358,15 +356,15 @@ impl GdeltaEncoder {
 
                     anchor = j + equal_part_len;
                     j = anchor - 1;
-                    if j < new_len - word_size {
-                        for &byte in &new_chunk[anchor..anchor + word_size - 1] {
+                    if j < new_len - Self::WORD_SIZE {
+                        for &byte in &new_chunk[anchor..anchor + Self::WORD_SIZE - 1] {
                             fp = (fp << move_bts).wrapping_add(gear(byte));
                         }
                     }
                 }
             }
 
-            if j >= new_len - word_size {
+            if j >= new_len - Self::WORD_SIZE {
                 let insert_data_len = new_len - anchor;
                 let insert_data = &new_chunk[anchor..(anchor + insert_data_len)];
                 let mut insert_instruction = insert_data_len.to_ne_bytes();
