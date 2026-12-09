@@ -56,10 +56,12 @@ struct TierSpec {
 
 fn builtin_tiers() -> Vec<TierSpec> {
     vec![
+        // ODESS labels the single-tier Palantir baseline: 12 raw features
+        // grouped in fours, giving three super-features.
         TierSpec { name: "ODESS".into(), tiers: vec![4], features_num: Some(12) },
         TierSpec { name: "N2_G3-2".into(), tiers: vec![3, 2], features_num: None },
         TierSpec { name: "N3_G4-3-2".into(), tiers: vec![4, 3, 2], features_num: None },
-        TierSpec { name: "N3_G8-4-2".into(), tiers: vec![12, 4, 2], features_num: None },
+        TierSpec { name: "N3_G12-4-2".into(), tiers: vec![12, 4, 2], features_num: None },
         TierSpec { name: "N4_G6-4-3-2".into(), tiers: vec![6, 4, 3, 2], features_num: None },
         TierSpec { name: "N5_G12-6-4-3-2".into(), tiers: vec![12, 6, 4, 3, 2], features_num: None },
         TierSpec { name: "N1_G12".into(), tiers: vec![12], features_num: Some(12) },
@@ -80,9 +82,13 @@ fn resolve_tiers(selected: &[String]) -> Result<Vec<TierSpec>, Box<dyn Error>> {
     }
     let mut out = Vec::new();
     for want in selected {
+        let name = match want.as_str() {
+            "N3_G8-4-2" => "N3_G12-4-2",
+            name => name,
+        };
         let spec = all
             .iter()
-            .find(|t| t.name == *want)
+            .find(|t| t.name == name)
             .ok_or_else(|| format!("unknown tier config `{want}`"))?
             .clone();
         out.push(spec);
@@ -279,6 +285,24 @@ fn walk_inner(
     Ok(())
 }
 
+fn feature_configuration<const N: usize>(
+    tier: &TierSpec,
+    sampling_rate: u64,
+) -> (PalantirHasher, TierConfig<N>) {
+    let hasher = match tier.features_num {
+        Some(fn_val) => {
+            PalantirHasher::with_features_num(sampling_rate, tier.tiers.clone(), fn_val)
+        }
+        None => PalantirHasher::new(sampling_rate, tier.tiers.clone()),
+    };
+    let arr: [u32; N] = tier.tiers.as_slice().try_into().expect("tier width mismatch");
+    let tier_config = match tier.features_num {
+        Some(fn_val) => TierConfig::with_features_num(arr, fn_val),
+        None => TierConfig::new(arr),
+    };
+    (hasher, tier_config)
+}
+
 fn run_timeline<const N: usize>(
     tier: &TierSpec,
     lifecycle: [LifecycleTierConfig; N],
@@ -287,17 +311,7 @@ fn run_timeline<const N: usize>(
     encoder: EncoderKind,
     version_dirs: &[(String, PathBuf)],
 ) -> io::Result<RunOutcome> {
-    let hasher = match tier.features_num {
-        Some(fn_val) => {
-            PalantirHasher::with_features_num(params.sampling_rate, tier.tiers.clone(), fn_val)
-        }
-        None => PalantirHasher::new(params.sampling_rate, tier.tiers.clone()),
-    };
-    let arr: [u32; N] = tier.tiers.as_slice().try_into().expect("tier width mismatch");
-    let tier_config = match tier.features_num {
-        Some(fn_val) => TierConfig::with_features_num(arr, fn_val),
-        None => TierConfig::new(arr),
-    };
+    let (hasher, tier_config) = feature_configuration(tier, params.sampling_rate);
     let scrubber =
         PalantirScrubber::new(hasher, build_encoder(encoder), tier_config, lifecycle, sc.clone());
     let shared = Rc::new(RefCell::new(scrubber));
@@ -577,4 +591,56 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     eprintln!("wrote {}", cli.out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marline_palantir::sf_generator::SuperFeatureGenerator;
+
+    #[test]
+    fn test_benchmark_passes_tiers_and_feature_override() {
+        let tier = TierSpec { name: "test".into(), tiers: vec![4, 3], features_num: Some(8) };
+        let (hasher, config) = feature_configuration::<2>(&tier, 7);
+        let features = hasher.generate_from_raw(&[0; 8]).unwrap();
+
+        assert_eq!(config.tier_list(), &[4, 3]);
+        assert_eq!(config.features_num(), Some(8));
+        assert_eq!(
+            features.iter().map(|feature| feature.tier_id()).collect::<Vec<_>>(),
+            [0, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn test_original_benchmark_configurations_accept_input() {
+        let dir =
+            std::env::temp_dir().join(format!("marline-metrics-config-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let data = b"small deterministic benchmark input";
+        fs::write(dir.join("input"), data).unwrap();
+        let versions = [("fixture".to_string(), dir.clone())];
+        let params = RunParams { sampling_rate: 7, cdc_min: 8192, cdc_avg: 32768, cdc_max: 65536 };
+        let names =
+            ["ODESS", "N2_G3-2", "N3_G4-3-2", "N3_G12-4-2", "N4_G6-4-3-2", "N5_G12-6-4-3-2"]
+                .map(str::to_string);
+        let outcomes: Vec<_> = resolve_tiers(&names)
+            .unwrap()
+            .iter()
+            .map(|tier| {
+                run_for_tier(
+                    tier,
+                    &params,
+                    &SearchConfig::default(),
+                    EncoderKind::Gdelta,
+                    &versions,
+                )
+            })
+            .collect();
+        fs::remove_dir_all(dir).unwrap();
+
+        for outcome in outcomes {
+            assert_eq!(outcome.unwrap().orig_mb, data.len() as f64 / MIB);
+        }
+    }
 }
