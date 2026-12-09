@@ -180,8 +180,18 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    /// How long a test that should finish at once may run before it is failed
+    /// as hung.
+    const HANG_TIMEOUT: Duration = Duration::from_secs(10);
+
     fn sfs(values: [u32; 2]) -> Vec<SuperFeature> {
         values.iter().map(|&v| SuperFeature::new(0, v)).collect()
+    }
+
+    /// Ends a version with the usual lifetime policy: every lifetime counts
+    /// down by one, and blocks that reach zero expire. Returns the expired ones.
+    fn next_version(table: &SFTable<[u8; 32], 2>) -> Vec<BlockID<[u8; 32]>> {
+        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap()
     }
 
     #[test]
@@ -192,7 +202,7 @@ mod tests {
         table.insert(&short, &sfs([10, 11]), 1);
         table.insert(&long, &sfs([20, 21]), 2);
 
-        let expired = table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+        let expired = next_version(&table);
 
         assert!(expired == [short.clone()], "only the short-lived block expires");
         assert!(table.nearest(&sfs([10, 11])).is_none(), "expired block must not match");
@@ -200,7 +210,7 @@ mod tests {
         assert!(table.nearest(&sfs([20, 21])) == Some(long.clone()), "long-lived block must match");
         assert_eq!(table.get_key_metric(&long), Some(1));
 
-        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+        next_version(&table);
 
         assert!(table.nearest(&sfs([20, 21])).is_none(), "expired block must not match");
         assert!(table.is_empty());
@@ -238,22 +248,22 @@ mod tests {
     }
 
     /// Runs `f` on its own thread and fails the test if it takes longer than
-    /// `secs` seconds, so that a hang fails CI instead of stalling it.
-    fn with_timeout<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    /// [`HANG_TIMEOUT`], so that a hang fails CI instead of stalling it.
+    fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let _ = tx.send(f());
         });
-        match rx.recv_timeout(Duration::from_secs(secs)) {
+        match rx.recv_timeout(HANG_TIMEOUT) {
             Ok(value) => value,
-            Err(RecvTimeoutError::Timeout) => panic!("did not finish within {secs} s"),
+            Err(RecvTimeoutError::Timeout) => panic!("did not finish within {HANG_TIMEOUT:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("panicked, see its output above"),
         }
     }
 
     #[test]
     fn test_unremovable_orphan_does_not_hang() {
-        let found = with_timeout(10, || {
+        let found = with_timeout(|| {
             let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
             let orphan = BlockID::new([7; 32]);
             // Postings without an entry: what a remove_entry that failed
@@ -272,11 +282,11 @@ mod tests {
         let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
         let block = BlockID::new([4; 32]);
         table.insert(&block, &sfs([40, 41]), 2);
-        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+        next_version(&table);
 
         // A duplicate refreshes its super-features into the current version.
         table.insert(&block, &sfs([40, 41]), 2);
-        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap();
+        next_version(&table);
 
         assert!(table.nearest(&sfs([40, 41])) == Some(block), "refreshed block must match");
     }
