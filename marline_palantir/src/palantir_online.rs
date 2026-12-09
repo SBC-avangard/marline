@@ -312,7 +312,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         if !self.bases.contains_key(&hash) {
             self.cache_base(hash, bytes);
         }
-        self.metadata_manager.refresh_super_features(&BlockID::new(hash), &sfs);
+        self.metadata_manager.index_super_features(&BlockID::new(hash), &sfs);
     }
 
     /// Super-features of a chunk, or `None` if it has no feature samples. The

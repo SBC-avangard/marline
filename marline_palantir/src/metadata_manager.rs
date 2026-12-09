@@ -81,7 +81,7 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
         super_features: &[SuperFeature],
         block_id: BlockID<H>,
     ) {
-        self.refresh_super_features(&block_id, super_features);
+        self.index_super_features(&block_id, super_features);
         self.fp_table.insert(fingerprint, block_id);
     }
 
@@ -97,15 +97,11 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
 
     /// Indexes `super_features` of `block_id` in every tier with a fresh lifetime.
     ///
-    /// An already indexed block keeps its postings and only has its lifetime
-    /// reset to the tier default. This is how a duplicate keeps its block
-    /// usable as a base: a block that keeps reappearing in new versions does
-    /// not expire.
-    pub fn refresh_super_features(
-        &mut self,
-        block_id: &BlockID<H>,
-        super_features: &[SuperFeature],
-    ) {
+    /// Used both for a new block and for a duplicate of an indexed one. An
+    /// already indexed block keeps its postings and only has its lifetime
+    /// reset to the tier default, so a block that keeps reappearing in new
+    /// versions does not expire.
+    pub fn index_super_features(&mut self, block_id: &BlockID<H>, super_features: &[SuperFeature]) {
         let mut first_index: usize;
         let mut last_index: usize = 0;
 
@@ -118,13 +114,9 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
         }
     }
 
-    /// Finish version: update lifecycle metrics and remove expired entries
-    pub fn finish_version(&self) -> Result<(), IndexError> {
-        self.expire_version().map(|_| ())
-    }
-
-    /// Like [`Self::finish_version`], and returns the blocks that dropped out
-    /// of every tier: no super-feature of theirs can match any more.
+    /// Ends a version: ages the lifetime of every block in every tier, removes
+    /// the expired ones, and returns the blocks that dropped out of every tier:
+    /// no super-feature of theirs can match any more.
     pub fn expire_version(&self) -> Result<Vec<BlockID<H>>, IndexError> {
         let mut expired = HashSet::new();
         for (id, table) in self.sf_tables.iter().enumerate() {

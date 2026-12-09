@@ -104,7 +104,7 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E, const N: us
     }
 
     pub fn update(&self) -> Result<(), IndexError> {
-        self.metadata_manager.finish_version()
+        self.metadata_manager.expire_version().map(|_| ())
     }
 }
 
