@@ -1,5 +1,27 @@
-//! Online (inline) Palantir pipeline: every chunk of a backup stream goes
-//! through chunking → hashing → compression → writing exactly once (paper §4).
+//! Online Palantir pipeline: deduplication and delta compression applied to a
+//! backup stream while it is being written.
+//!
+//! Every chunk goes through these steps once:
+//! 1. **Chunking.** FastCDC cuts the input into content-defined chunks and, in
+//!    the same scan, samples 12 raw features of each chunk.
+//! 2. **Fingerprint.** blake3 of the chunk. A fingerprint seen before means an
+//!    exact duplicate, and nothing new is stored.
+//! 3. **Base search.** The raw features are grouped into super-features (SFs):
+//!    hashes that usually stay equal when two chunks differ only a little. SF
+//!    tables are searched tier by tier, from the strictest tier (more features
+//!    per SF, only very similar chunks match) to the loosest one. The first
+//!    chunk found is the base.
+//! 4. **Delta.** The chunk is encoded as a difference from the base, and the
+//!    delta is compressed with zstd. It is kept only if it beats what zstd alone
+//!    achieves on recent chunks (see `FpFilter`); otherwise the chunk is stored
+//!    on its own.
+//! 5. **Write.** Only chunks stored on their own get their SFs indexed, so a
+//!    base is never a delta itself and any chunk is restored in at most one
+//!    delta step.
+//!
+//! Data arrives in versions (one backup run each). [`OnlineSBC::finish_version`]
+//! ends a version: each tier keeps SFs for a limited number of versions, and a
+//! chunk that shows up again as a duplicate renews its SFs.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -19,17 +41,19 @@ use crate::mock_rocksdb::Entry;
 use crate::sf_generator::SuperFeatureGenerator;
 use crate::types::{BlockID, SuperFeature, TierConfig};
 
-// Chunk sizes of the online pipeline. `CHUNK_MIN_SIZE` is also the start of the
-// feature-collection window inside each chunk.
+// Chunk sizes of the online pipeline. The chunker samples features only after
+// the first `CHUNK_MIN_SIZE` bytes of a chunk, so chunks no longer than that get
+// no features at all.
 const CHUNK_MIN_SIZE: usize = 512 * KB;
 const CHUNK_AVG_SIZE: usize = MB;
 const CHUNK_MAX_SIZE: usize = 2 * MB;
 
-/// zstd level for both independent blocks and deltas (`0` = zstd default).
+/// zstd level for stored chunks and deltas. `0` selects zstd's default level
+/// (currently 3).
 const ZSTD_LEVEL: i32 = 0;
 
-/// `L` of the false-positive filter: how many recent lossless compression
-/// ratios it averages. The paper does not fix a value.
+/// How many of the most recent chunks stored on their own [`FpFilter`] uses
+/// for its average compression ratio.
 const FP_WINDOW: usize = 64;
 
 /// A backup target that deduplicates and delta-compresses data as it is written.
@@ -42,8 +66,9 @@ pub trait OnlineSBC<
 {
     /// Chunks `data` and stores every chunk in a single pass.
     ///
-    /// Returns the recipe of `data`: fingerprints of its chunks in order, each
-    /// readable with [`OnlineSBC::read_chunk`].
+    /// Returns the recipe of `data`: the fingerprints of its chunks in order.
+    /// Reading them back with [`OnlineSBC::read_chunk`] and concatenating the
+    /// results restores `data`.
     ///
     /// # Errors
     ///
@@ -73,8 +98,10 @@ pub trait OnlineSBC<
     /// independent base, [`PalantirError::Compression`] if zstd fails.
     fn read_chunk(&self, hash: &H) -> Result<Vec<u8>, PalantirError>;
 
-    /// Closes the current backup version: ages super-features of every tier and
-    /// drops the expired ones (paper §3.4).
+    /// Ends the current backup version. Every SF tier counts down the lifetime
+    /// of its SFs; SFs whose lifetime runs out stop matching, and chunks that no
+    /// tier indexes any more leave the base cache. Stored data is not touched:
+    /// every chunk stays readable.
     ///
     /// # Errors
     ///
@@ -90,17 +117,22 @@ pub trait OnlineSBC<
 /// How a unique chunk is kept in the store.
 #[derive(Debug)]
 enum StoredBlock<H> {
-    /// zstd of the chunk bytes.
+    /// The chunk on its own, compressed with zstd.
     Independent(Vec<u8>),
-    /// zstd of a delta against `base`, which is always an independent block.
+    /// A zstd-compressed delta from `base`. Restoring it needs the base's
+    /// bytes; the base is always an `Independent` chunk.
     Delta { base: H, delta: Vec<u8> },
 }
 
-/// Adaptive false-positive filter (paper §3.3).
+/// Decides whether a delta is worth storing.
 ///
-/// Keeps the compression ratios (`raw / compressed`) of the last `L` blocks
-/// that went through lossless compression. A delta is a true positive when its
-/// ratio beats their average.
+/// A similar-looking base does not guarantee a small delta, and a delta only
+/// pays off if it takes less space than the chunk compressed on its own.
+/// Compressing every matched chunk with zstd just to compare would double the
+/// compression work, so the filter compares with an estimate instead: the
+/// average zstd ratio (`raw size / compressed size`) of the last
+/// [`FP_WINDOW`] chunks stored on their own. A delta is accepted when its own
+/// ratio (`raw chunk size / compressed delta size`) is higher.
 #[derive(Debug)]
 struct FpFilter {
     ratios: VecDeque<f64>,
@@ -115,7 +147,8 @@ impl FpFilter {
         Self { ratios: VecDeque::with_capacity(window), sum: 0.0, window }
     }
 
-    /// Records the ratio of one lossless-compressed block.
+    /// Adds the ratio of a chunk just stored on its own and drops the oldest one
+    /// once the window is full. `sum` is kept so that `threshold` is O(1).
     fn record(&mut self, ratio: f64) {
         if self.ratios.len() == self.window {
             if let Some(old) = self.ratios.pop_front() {
@@ -126,7 +159,7 @@ impl FpFilter {
         self.sum += ratio;
     }
 
-    /// Average of the recorded ratios; `1.0` (raw storage) before any record.
+    /// Average ratio in the window; `1.0` (no compression) while it is empty.
     fn threshold(&self) -> f64 {
         if self.ratios.is_empty() {
             1.0
@@ -135,41 +168,42 @@ impl FpFilter {
         }
     }
 
-    /// Whether a delta with the given ratio is worth storing.
+    /// Whether a delta with compression ratio `delta_ratio` beats the average.
     fn accepts(&self, delta_ratio: f64) -> bool {
         delta_ratio > self.threshold()
     }
 }
 
-/// Inline Palantir: chunking, fingerprinting, deduplication, tiered base
-/// matching, delta encoding, false-positive filtering and lossless compression
-/// in one pass per chunk.
+/// Deduplicating, delta-compressing store that processes data as it is written.
+/// See the module docs for the steps every chunk goes through.
 pub struct PalantirOnline<
     S,
     H: Clone + Eq + Hash + Send + Sync + 'static + std::default::Default,
     E: Encoder,
     const N: usize,
 > {
+    /// Turns the raw features of a chunk into super-features.
     sf_gen: S,
-    /// FP table and multi-tier SF tables.
+    /// Fingerprint table (exact duplicates) and per-tier SF tables (similar
+    /// chunks).
     metadata_manager: MetadataManager<H, N>,
     /// Delta encoder.
     encoder: E,
-    /// False-positive filter over recent lossless compression ratios.
+    /// Decides whether a delta is worth keeping.
     fp_filter: FpFilter,
-    /// Compute super-features with a second scan over each chunk (baseline
-    /// two-pass mode) instead of reusing raw features collected during chunking.
+    /// Recompute features with a second scan of each chunk instead of using the
+    /// ones sampled during chunking (see [`Self::set_naive`]).
     naive: bool,
     /// Build an encoder manifest for each potential base when it is stored.
     manifests: bool,
-    /// Stored form of every unique chunk.
+    /// What is written: every unique chunk, on its own or as a delta.
     store: HashMap<H, StoredBlock<H>>,
-    /// Raw bytes (and manifest) of every block indexed in at least one SF
-    /// tier, i.e. of every block that can be picked as a base. A block leaves
-    /// when it expires from all tiers. With a tier that never expires this
-    /// grows with the number of unique bases, unbounded.
+    /// Raw bytes (and encoder manifest, if enabled) of every chunk that can
+    /// serve as a base, i.e. that is still indexed in some SF tier. Deltas are
+    /// encoded against these bytes. A chunk leaves once its SFs expired in every
+    /// tier; with a tier that never expires, the cache keeps every base.
     bases: HashMap<H, Entry>,
-    /// Running total of the stored representation sizes.
+    /// Total size of everything in `store`.
     stored_bytes: usize,
     /// Count of chunks stored as deltas.
     delta_stored: u64,
@@ -263,10 +297,11 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         Ok(hash)
     }
 
-    /// Moves the super-features of a duplicate into the current version
-    /// (paper §3.4). A block that had expired from every tier is indexed and
-    /// cached again from the bytes in hand. Duplicates of delta blocks and of
-    /// blocks without super-features have nothing to move.
+    /// A duplicate shows that its chunk is still in use, so the chunk's SFs get
+    /// a fresh lifetime in every tier. If they had already expired everywhere,
+    /// the chunk is indexed and cached again from the duplicate's bytes.
+    /// Duplicates of delta chunks, and of chunks without SFs, have no SFs to
+    /// renew.
     fn refresh_duplicate(&mut self, hash: [u8; 32], bytes: Cow<'_, [u8]>, in_pass: &[u32; 12]) {
         if !matches!(self.store.get(&hash), Some(StoredBlock::Independent(_))) {
             return;
@@ -280,9 +315,10 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         self.metadata_manager.refresh_super_features(&BlockID::new(hash), &sfs);
     }
 
-    /// Super-features of a chunk, or `None` when its feature window holds no
-    /// sample (chunks of at most `CHUNK_MIN_SIZE` bytes): such features would be
-    /// all `u32::MAX` and every short chunk would match every other one.
+    /// Super-features of a chunk, or `None` if it has no feature samples. The
+    /// chunker samples only after the first `CHUNK_MIN_SIZE` bytes, so a chunk
+    /// no longer than that has all 12 features at `u32::MAX`; giving such chunks
+    /// SFs would make all of them match each other.
     fn super_features(&self, bytes: &[u8], in_pass: &[u32; 12]) -> Option<Vec<SuperFeature>> {
         let raw = if self.naive {
             // Baseline: recompute features with a second scan over the chunk.
@@ -298,8 +334,9 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         Some(self.sf_gen.generate_from_raw(&raw))
     }
 
-    /// Matches a base tier by tier, delta-encodes against it and keeps the
-    /// delta if it passes the false-positive filter. Returns whether it did.
+    /// Looks for a similar chunk (tier by tier, strictest first), encodes `bytes`
+    /// as a delta from it and stores the delta if [`FpFilter`] accepts it.
+    /// Returns whether the chunk was stored as a delta.
     fn try_store_delta(
         &mut self,
         hash: [u8; 32],
@@ -310,7 +347,8 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
             return Ok(false);
         };
         let base = *base_id.hash();
-        // SF tables index only independent blocks, and those are all cached.
+        // Only chunks stored on their own are indexed, and all of them are
+        // cached, so a miss here means the state is inconsistent.
         let entry = self.bases.get(&base).ok_or_else(|| {
             PalantirError::CorruptStore(format!("indexed base {} is not cached", hex(&base)))
         })?;
@@ -330,8 +368,9 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         Ok(true)
     }
 
-    /// Stores a chunk on its own. A chunk with super-features becomes a
-    /// candidate base: it is indexed and its raw bytes are cached.
+    /// Stores a chunk on its own (zstd) and records its compression ratio for
+    /// [`FpFilter`]. A chunk with SFs can later serve as a base, so its SFs are
+    /// indexed and its raw bytes cached.
     fn store_independent(
         &mut self,
         hash: [u8; 32],
@@ -369,8 +408,8 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
     /// # Arguments
     /// * `sf_gen` — The super-feature generator.
     /// * `encoder` — The delta encoder.
-    /// * `tier_config` — Tier configuration (super-feature sizes per tier).
-    /// * `lifecycle_configs` — Per-tier lifecycle policies.
+    /// * `tier_config` — How many raw features each tier groups into one SF.
+    /// * `lifecycle_configs` — For how many versions each tier keeps SFs.
     /// * `search_config` — Search settings of the SF tables.
     ///
     /// # Defaults
@@ -400,12 +439,10 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
         }
     }
 
-    /// Switches between the optimized single-pass and baseline two-pass
-    /// super-feature computation.
-    ///
-    /// When `true`, raw features of each chunk are recomputed with a second
-    /// scan of the chunk data; when `false` (default), the features collected
-    /// during chunking are reused.
+    /// With `true`, the raw features of each chunk are recomputed with a second
+    /// scan of its bytes instead of using the ones the chunker sampled in the
+    /// same scan that found the chunk. The result is identical, only slower:
+    /// this mode exists to measure what the single scan saves. Off by default.
     pub fn set_naive(&mut self, naive: bool) {
         self.naive = naive;
     }
@@ -415,9 +452,9 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
     /// A manifest is the encoder's index of a base (for gdelta, word hash →
     /// offset), built once when the base is stored and reused by every delta
     /// against it. Without one the encoder rebuilds the index on each encode.
-    /// A manifest costs one extra scan per base and memory on the order of the
-    /// base size (more than 10× it for gdelta). Encoders without manifest
-    /// support ignore this setting. Off by default.
+    /// A manifest costs one extra scan per base and memory: about 34× the base
+    /// size for gdelta. Encoders without manifest support ignore this setting.
+    /// Off by default.
     pub fn set_manifests(&mut self, manifests: bool) {
         self.manifests = manifests;
     }

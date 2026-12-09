@@ -85,20 +85,22 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
         self.fp_table.insert(fingerprint, block_id);
     }
 
-    /// Registers a block in the fingerprint table only.
+    /// Registers a block in the fingerprint table only, without super-features.
     ///
-    /// Used for blocks that must be deduplicated against but never picked as a
-    /// base: delta blocks, whose super-features Palantir does not index (paper §3.2),
-    /// and blocks too short to yield any feature sample.
+    /// Such a block is found as an exact duplicate but never picked as a base.
+    /// Used for delta blocks (a base must not be a delta itself, or restoring
+    /// would have to walk chains of deltas) and for blocks too short to yield
+    /// any feature sample.
     pub fn add_fingerprint(&mut self, fingerprint: H, block_id: BlockID<H>) {
         self.fp_table.insert(fingerprint, block_id);
     }
 
-    /// Puts `super_features` of `block_id` into the current version of every tier.
+    /// Indexes `super_features` of `block_id` in every tier with a fresh lifetime.
     ///
     /// An already indexed block keeps its postings and only has its lifetime
-    /// restarted at the tier default. This is how a duplicate moves its
-    /// super-features from version `T - 1` to `T` (paper §3.4).
+    /// reset to the tier default. This is how a duplicate keeps its block
+    /// usable as a base: a block that keeps reappearing in new versions does
+    /// not expire.
     pub fn refresh_super_features(
         &mut self,
         block_id: &BlockID<H>,
