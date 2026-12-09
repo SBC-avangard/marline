@@ -13,7 +13,7 @@
 //!    chunk found is the base.
 //! 4. **Delta.** The chunk is encoded as a difference from the base, and the
 //!    delta is compressed with zstd. It is kept only if it beats what zstd alone
-//!    achieves on recent chunks (see `FpFilter`); otherwise the chunk is stored
+//!    achieves on recent chunks (see `DeltaFilter`); otherwise the chunk is stored
 //!    on its own.
 //! 5. **Write.** Only chunks stored on their own get their SFs indexed, so a
 //!    base is never a delta itself and any chunk is restored in at most one
@@ -52,9 +52,9 @@ const CHUNK_MAX_SIZE: usize = 2 * MB;
 /// (currently 3).
 const ZSTD_LEVEL: i32 = 0;
 
-/// How many of the most recent chunks stored on their own [`FpFilter`] uses
+/// How many of the most recent chunks stored on their own [`DeltaFilter`] uses
 /// for its average compression ratio.
-const FP_WINDOW: usize = 64;
+const DELTA_FILTER_WINDOW: usize = 64;
 
 /// A backup target that deduplicates and delta-compresses data as it is written.
 pub trait OnlineSBC<
@@ -131,16 +131,16 @@ enum StoredBlock<H> {
 /// Compressing every matched chunk with zstd just to compare would double the
 /// compression work, so the filter compares with an estimate instead: the
 /// average zstd ratio (`raw size / compressed size`) of the last
-/// [`FP_WINDOW`] chunks stored on their own. A delta is accepted when its own
+/// [`DELTA_FILTER_WINDOW`] chunks stored on their own. A delta is accepted when its own
 /// ratio (`raw chunk size / compressed delta size`) is higher.
 #[derive(Debug)]
-struct FpFilter {
+struct DeltaFilter {
     ratios: VecDeque<f64>,
     sum: f64,
     window: usize,
 }
 
-impl FpFilter {
+impl DeltaFilter {
     /// A filter over the last `window` ratios; `window` must be positive.
     fn new(window: usize) -> Self {
         debug_assert!(window > 0, "an empty window would never evict");
@@ -190,7 +190,7 @@ pub struct PalantirOnline<
     /// Delta encoder.
     encoder: E,
     /// Decides whether a delta is worth keeping.
-    fp_filter: FpFilter,
+    delta_filter: DeltaFilter,
     /// Recompute features with a second scan of each chunk instead of using the
     /// ones sampled during chunking (see [`Self::set_naive`]).
     naive: bool,
@@ -335,7 +335,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
     }
 
     /// Looks for a similar chunk (tier by tier, strictest first), encodes `bytes`
-    /// as a delta from it and stores the delta if [`FpFilter`] accepts it.
+    /// as a delta from it and stores the delta if [`DeltaFilter`] accepts it.
     /// Returns whether the chunk was stored as a delta.
     fn try_store_delta(
         &mut self,
@@ -358,7 +358,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         };
         let delta = compress(&delta)?;
 
-        if !self.fp_filter.accepts(bytes.len() as f64 / delta.len() as f64) {
+        if !self.delta_filter.accepts(bytes.len() as f64 / delta.len() as f64) {
             return Ok(false);
         }
         self.stored_bytes += delta.len();
@@ -369,7 +369,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
     }
 
     /// Stores a chunk on its own (zstd) and records its compression ratio for
-    /// [`FpFilter`]. A chunk with SFs can later serve as a base, so its SFs are
+    /// [`DeltaFilter`]. A chunk with SFs can later serve as a base, so its SFs are
     /// indexed and its raw bytes cached.
     fn store_independent(
         &mut self,
@@ -378,7 +378,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         sfs: Option<Vec<SuperFeature>>,
     ) -> Result<(), PalantirError> {
         let compressed = compress(&bytes)?;
-        self.fp_filter.record(bytes.len() as f64 / compressed.len() as f64);
+        self.delta_filter.record(bytes.len() as f64 / compressed.len() as f64);
         self.stored_bytes += compressed.len();
         self.store.insert(hash, StoredBlock::Independent(compressed));
 
@@ -429,7 +429,7 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
             sf_gen,
             metadata_manager: MetadataManager::new(tier_config, lifecycle_configs, &search_config),
             encoder,
-            fp_filter: FpFilter::new(FP_WINDOW),
+            delta_filter: DeltaFilter::new(DELTA_FILTER_WINDOW),
             naive: false,
             manifests: false,
             store: HashMap::new(),
@@ -524,7 +524,7 @@ mod tests {
     }
 
     /// Produces incompressible "deltas" as long as the new chunk, so every
-    /// match fails the false-positive filter. Counts its calls.
+    /// match fails the delta filter. Counts its calls.
     #[derive(Default)]
     struct NoiseEncoder {
         calls: Cell<usize>,
@@ -868,8 +868,8 @@ mod tests {
     }
 
     #[test]
-    fn test_fp_filter_averages_last_l_ratios() {
-        let mut filter = FpFilter::new(2);
+    fn test_delta_filter_averages_recent_ratios() {
+        let mut filter = DeltaFilter::new(2);
         assert_eq!(filter.threshold(), 1.0);
         assert!(!filter.accepts(1.0), "a delta must beat raw storage");
 
