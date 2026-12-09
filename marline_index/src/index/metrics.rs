@@ -32,27 +32,29 @@ impl<K: Clone + Eq + Hash + Send + Sync> MetricsMap<K> {
         Self { data: RwLock::new(HashMap::new()) }
     }
 
-    /// Applies `update_fn` to every metric, then removes entries where `cleanup_fn` returns `true`.
+    /// Applies `update_fn` to every metric, then removes entries where `cleanup_fn` returns `true`
+    /// for the updated value. Both happen in one pass over the map.
     ///
     /// This is a convenience method for garbage-collecting stale entries
-    /// without holding the lock across iterator boundaries.
+    /// without holding the lock across iterator boundaries. Returns the removed
+    /// keys, so that the owner can drop whatever else it keeps for them (e.g.
+    /// their sketches in an index).
     pub fn update_and_clean(
         &self,
         update_fn: &mut dyn FnMut(&mut Metric),
         cleanup_fn: &dyn Fn(Metric) -> bool,
-    ) {
+    ) -> Vec<K> {
         let mut data = self.data.write().unwrap();
-
-        for metric in data.values_mut() {
+        let mut removed = Vec::new();
+        data.retain(|key, metric| {
             update_fn(metric);
-        }
-
-        let to_remove: Vec<K> =
-            data.iter().filter(|(_, &m)| cleanup_fn(m)).map(|(k, _)| k.clone()).collect();
-
-        for key in to_remove {
-            data.remove(&key);
-        }
+            let expired = cleanup_fn(*metric);
+            if expired {
+                removed.push(key.clone());
+            }
+            !expired
+        });
+        removed
     }
 }
 
@@ -130,17 +132,29 @@ mod tests {
     }
 
     #[test]
-    fn update_and_clean_removes_entries_matching_cleanup() {
+    fn update_and_clean_checks_the_updated_value() {
         let m = MetricsMap::new();
         m.set_metric(&1, 1);
-        m.set_metric(&2, 5);
+        m.set_metric(&2, 7); // passes the threshold only after the update
         m.set_metric(&3, 10);
 
-        // Increment all metrics by 1, remove those > 7
-        m.update_and_clean(&mut |m: &mut Metric| *m += 1, &|m: Metric| m > 7);
+        let mut removed = m.update_and_clean(&mut |m: &mut Metric| *m += 1, &|m: Metric| m > 7);
+        removed.sort();
 
+        assert!(removed == [2, 3], "keys 2 and 3 end above 7 after the update");
         assert_eq!(m.get_metric(&1), Some(2));
-        assert_eq!(m.get_metric(&2), Some(6));
+        assert_eq!(m.get_metric(&2), None);
         assert_eq!(m.get_metric(&3), None);
+    }
+
+    #[test]
+    fn update_and_clean_with_nothing_expired_returns_empty() {
+        let m = MetricsMap::new();
+        m.set_metric(&1, 1);
+
+        let removed = m.update_and_clean(&mut |m: &mut Metric| *m += 1, &|m: Metric| m > 7);
+
+        assert!(removed.is_empty(), "nothing crosses the threshold");
+        assert_eq!(m.get_metric(&1), Some(2));
     }
 }

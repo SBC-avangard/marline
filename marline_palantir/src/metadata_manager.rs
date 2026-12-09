@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::lifecycle_manager::{LifecycleManager, LifecycleTierConfig};
 use crate::tables::{FPTable, SFTable};
 use crate::types::{BlockID, SuperFeature, TierConfig};
@@ -79,8 +81,27 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
         super_features: &[SuperFeature],
         block_id: BlockID<H>,
     ) {
-        self.fp_table.insert(fingerprint, block_id.clone());
+        self.index_super_features(&block_id, super_features);
+        self.fp_table.insert(fingerprint, block_id);
+    }
 
+    /// Registers a block in the fingerprint table only, without super-features.
+    ///
+    /// Such a block is found as an exact duplicate but never picked as a base.
+    /// Used for delta blocks (a base must not be a delta itself, or restoring
+    /// would have to walk chains of deltas) and for blocks too short to yield
+    /// any feature sample.
+    pub fn add_fingerprint(&mut self, fingerprint: H, block_id: BlockID<H>) {
+        self.fp_table.insert(fingerprint, block_id);
+    }
+
+    /// Indexes `super_features` of `block_id` in every tier with a fresh lifetime.
+    ///
+    /// Used both for a new block and for a duplicate of an indexed one. An
+    /// already indexed block keeps its postings and only has its lifetime
+    /// reset to the tier default, so a block that keeps reappearing in new
+    /// versions does not expire.
+    pub fn index_super_features(&mut self, block_id: &BlockID<H>, super_features: &[SuperFeature]) {
         let mut first_index: usize;
         let mut last_index: usize = 0;
 
@@ -89,18 +110,24 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
             last_index += self.sf_counts[i];
             let slice = &super_features[first_index..last_index];
             let metric = self.lifecycle_manager.default_tier_metric(i as TierID);
-            self.sf_tables[i].insert(&block_id, slice, metric);
+            self.sf_tables[i].insert(block_id, slice, metric);
         }
     }
 
-    /// Finish version: update lifecycle metrics and remove expired entries
-    pub fn finish_version(&self) -> Result<(), IndexError> {
+    /// Ends a version: ages the lifetime of every block in every tier, removes
+    /// the expired ones, and returns the blocks that dropped out of every tier:
+    /// no super-feature of theirs can match any more.
+    pub fn expire_version(&self) -> Result<Vec<BlockID<H>>, IndexError> {
+        let mut expired = HashSet::new();
         for (id, table) in self.sf_tables.iter().enumerate() {
             let upd_fn = self.lifecycle_manager.tier_between_backups_upd_fn(id as TierID);
             let filter_fn = self.lifecycle_manager.tier_drop_or_not_fn(id as TierID);
-            table.update_and_clean(upd_fn, filter_fn)?;
+            expired.extend(table.update_and_clean(upd_fn, filter_fn)?);
         }
-        Ok(())
+        Ok(expired
+            .into_iter()
+            .filter(|block| self.sf_tables.iter().all(|t| t.get_key_metric(block).is_none()))
+            .collect())
     }
 
     pub fn fp_table_size(&self) -> usize {
@@ -203,7 +230,37 @@ impl<H: ChunkHash + Send + Sync> AnySFTable<H> {
         &self,
         update_fn: impl FnMut(Metric) -> Metric,
         cleanup_fn: impl Fn(Metric) -> bool,
-    ) -> Result<(), IndexError> {
+    ) -> Result<Vec<BlockID<H>>, IndexError> {
         any_sf_method!(self, update_and_clean(update_fn, cleanup_fn))
+    }
+
+    fn get_key_metric(&self, block_id: &BlockID<H>) -> Option<Metric> {
+        any_sf_method!(self, get_key_metric(block_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expire_version_reports_only_blocks_gone_from_every_tier() {
+        let configs = [
+            LifecycleTierConfig::new(2, |x| x, |x| x - 1, |x| x == 0),
+            LifecycleTierConfig::new(2, |x| x, |x| x - 1, |x| x == 0),
+            LifecycleTierConfig::new(1, |x| x, |x| x - 1, |x| x == 0),
+        ];
+        let mut mm = MetadataManager::<[u8; 32], 3>::new(
+            TierConfig::new([4, 3, 2]),
+            configs,
+            &SearchConfig::default(),
+        );
+        let block = BlockID::new([7; 32]);
+        // 3 + 4 + 6 super-features for tiers of 4, 3 and 2 features.
+        let sfs: Vec<SuperFeature> = (0..13).map(|v| SuperFeature::new(0, v)).collect();
+        mm.add_block([7; 32], &sfs, block.clone());
+
+        assert!(mm.expire_version().unwrap().is_empty(), "tier 3 dropped it, tiers 1-2 hold it");
+        assert!(mm.expire_version().unwrap() == [block], "now it is gone from every tier");
     }
 }

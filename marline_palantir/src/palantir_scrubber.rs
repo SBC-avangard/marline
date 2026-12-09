@@ -104,7 +104,7 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E, const N: us
     }
 
     pub fn update(&self) -> Result<(), IndexError> {
-        self.metadata_manager.finish_version()
+        self.metadata_manager.expire_version().map(|_| ())
     }
 }
 
@@ -157,6 +157,12 @@ where
                                             } else {
                                                 let _ =
                                                     target_map.insert(*hash, chunk_data.clone());
+                                                // Its SFs get indexed below, so it must be
+                                                // readable as a base.
+                                                self.manifest_base.insert(
+                                                    *hash,
+                                                    Entry::from(chunk_data.clone()),
+                                                )?;
                                             }
                                         }
                                         (base_chunk, Some(manifest)) => {
@@ -257,19 +263,4 @@ pub(crate) fn get_manifest<'a>(
     let base_chunk = target_map.get_2(&cur).unwrap().get_data();
     let manifest = target_map.get_2(&cur).unwrap().get_manifest();
     (base_chunk, manifest)
-}
-
-pub(crate) fn get_entry<'a>(
-    target_map: &'a mut MockRocksDBMap,
-    delta_bases: &HashMap<[u8; 32], [u8; 32]>,
-    hash: &[u8; 32],
-) -> &'a mut Entry {
-    let mut chain = Vec::new();
-    let mut cur = *hash;
-    while let Some(&base) = delta_bases.get(&cur) {
-        chain.push(cur);
-        cur = base;
-    }
-
-    target_map.get_2_mut(&cur).unwrap()
 }
