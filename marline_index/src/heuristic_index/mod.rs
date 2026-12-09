@@ -91,10 +91,6 @@ where
             postings.retain(|keys| keys.len() <= max_df);
         }
 
-        if config.rare_first {
-            postings.sort_by_key(Vec::len);
-        }
-
         Ok(postings.into_iter().flatten().collect())
     }
 }

@@ -16,7 +16,9 @@ pub struct SearchConfig {
     /// `None` probes every query feature.
     pub max_df: Option<usize>,
 
-    /// Probe query features in ascending document-frequency order.
+    /// Retained for compatibility with existing search configurations.
+    ///
+    /// The current search evaluates all selected candidates, so this flag has no effect.
     pub rare_first: bool,
 
     /// Skip keys whose false-positive metric is greater than or equal to this value.

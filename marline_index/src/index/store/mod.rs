@@ -17,10 +17,10 @@ where
     /// Returns all keys that contain the feature.
     fn posting_list(&self, feature: F) -> Result<Vec<K>, IndexError>;
 
-    /// Adds the key to the feature's posting list.
+    /// Adds the key to the feature's posting list and records the feature for scoring.
     fn insert_posting(&self, feature: F, key: K) -> Result<(), IndexError>;
 
-    /// Removes the key from the feature's posting list.
+    /// Removes the key from the feature's posting list and removes the feature from scoring.
     fn remove_posting(&self, feature: F, key: &K) -> Result<(), IndexError>;
 
     /// Returns the number of distinct features stored for `key` (0 if absent).

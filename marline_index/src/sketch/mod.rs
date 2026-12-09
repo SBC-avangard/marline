@@ -28,7 +28,10 @@ pub trait Sketch: Eq + Hash + Clone + Send + Sync + 'static {
     fn len(&self) -> usize;
 
     /// Returns the number of distinct feature values in the sketch.
-    fn distinct_len(&self) -> usize;
+    fn distinct_len(&self) -> usize {
+        let mut previous = None;
+        self.iter().filter(|&value| previous.replace(value) != Some(value)).count()
+    }
 
     /// Returns `true` if the sketch is empty.
     fn is_empty(&self) -> bool;
@@ -96,18 +99,6 @@ where
 
     fn len(&self) -> usize {
         N
-    }
-
-    fn distinct_len(&self) -> usize {
-        let mut count = 0;
-        let mut prev: Option<F> = None;
-        for &value in &self.items {
-            if prev != Some(value) {
-                count += 1;
-                prev = Some(value);
-            }
-        }
-        count
     }
 
     fn is_empty(&self) -> bool {

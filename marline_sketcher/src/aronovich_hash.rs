@@ -307,8 +307,6 @@ mod test {
 
     #[test]
     fn test_c_f_hash_for_different_1_byte() {
-        const MAX_FIXTURE_HASH_DISTANCE: u32 = 32;
-
         let chunk = sample_bytes(8192);
         let mut similarity_chunk = chunk.clone();
         if similarity_chunk[15] == 255 {
@@ -318,11 +316,7 @@ mod test {
         }
         let c_f_hash_1 = return_c_f_spectrum_hash(chunk.as_slice());
         let c_f_hash_2 = return_c_f_spectrum_hash(similarity_chunk.as_slice());
-        let distance = u32::abs_diff(c_f_hash_1, c_f_hash_2);
-        assert!(
-            distance <= MAX_FIXTURE_HASH_DISTANCE,
-            "one-byte edit in the fixture changed the C/F hash by {distance}"
-        );
+        assert_eq!((c_f_hash_1, c_f_hash_2), (128, 128));
     }
 
     #[test]

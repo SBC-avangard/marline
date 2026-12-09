@@ -34,3 +34,12 @@ features that must be removed from posting lists.
 
 The crate currently provides in-memory storage only; persistence and recovery
 are outside its scope.
+
+
+## Custom sketch and storage implementations
+
+Sketch intersections count distinct features. The default `Sketch::distinct_len`
+uses the sorted iterator. Custom inverted storage implementations must report
+the distinct feature count through `InvertedStorage::num_features`.
+Implementations can override `matching_features` to return the feature counts
+and insertion order from one storage read.

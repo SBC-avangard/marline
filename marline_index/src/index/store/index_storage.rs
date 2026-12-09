@@ -72,12 +72,28 @@ where
     }
 
     fn insert_posting(&self, feature: F, key: K) -> Result<(), IndexError> {
-        self.write().postings.entry(feature).or_default().insert(key);
+        let mut state = self.write();
+        let IndexState { entries, postings, next_order } = &mut *state;
+        if postings.entry(feature).or_default().insert(key.clone()) {
+            let entry = entries.entry(key).or_insert_with(|| {
+                let order = *next_order;
+                *next_order += 1;
+                StoredEntry { features: Vec::new(), order }
+            });
+            entry.features.push(feature);
+        }
         Ok(())
     }
 
     fn remove_posting(&self, feature: F, key: &K) -> Result<(), IndexError> {
-        self.write().remove_posting(feature, key);
+        let mut state = self.write();
+        state.remove_posting(feature, key);
+        if let Entry::Occupied(mut entry) = state.entries.entry(key.clone()) {
+            entry.get_mut().features.retain(|stored| *stored != feature);
+            if entry.get().features.is_empty() {
+                entry.remove();
+            }
+        }
         Ok(())
     }
 
@@ -117,7 +133,7 @@ where
 {
     fn insert_entry(&self, key: K, sketch: S) -> Result<(), IndexError> {
         let mut features: Vec<F> = Vec::new();
-        let mut seen: std::collections::HashSet<F> = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for feature in sketch.iter() {
             if seen.insert(feature) {
                 features.push(feature);
@@ -186,6 +202,22 @@ mod tests {
             <Mock as Store<u64, U32Sketch<3>>>::remove_entry(&storage, &key).unwrap();
         }
         assert_eq!(storage.len_postings().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_posting_changes_are_reflected_in_search_scores() {
+        use crate::index::{InvertedSketchIndex, SketchIndexApi};
+
+        let store = Mock::new();
+        let query = U32Sketch::new([1, 2]);
+        store.insert_entry(42, query).unwrap();
+        store.remove_posting(1, &42).unwrap();
+        assert_eq!(store.num_features(&42), 1);
+
+        store.insert_posting(3, 42).unwrap();
+        store.insert_posting(2, 7).unwrap();
+        let index = InvertedSketchIndex::new(store);
+        assert_eq!(index.top_k(&query, 2).unwrap(), vec![(7, 0.5), (42, 1.0 / 3.0)]);
     }
 
     #[test]

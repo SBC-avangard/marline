@@ -76,6 +76,11 @@ impl PalantirHasher {
         Self::with_features_num_and_seed(sampling_rate, tier_list, features_num, DEFAULT_SEED)
     }
 
+    /// Creates a hasher with an explicit feature count and coefficient seed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sampling rate, tier sizes, or feature count are invalid.
     pub fn with_features_num_and_seed(
         sampling_rate: u64,
         tier_list: Vec<u32>,

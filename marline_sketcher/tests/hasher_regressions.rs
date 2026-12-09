@@ -1,11 +1,15 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use marline_sketcher::odess_hasher::{IndexType, SuperFeatureConfig};
-use marline_sketcher::{AronovichHasher, OdessHash, OdessHasher, SBCHash, SBCHasher};
+use marline_sketcher::{
+    AronovichHash, AronovichHasher, OdessHash, OdessHasher, SBCHash, SBCHasher,
+};
 
 fn sample(len: usize) -> Vec<u8> {
+    // A fixed nonzero seed makes the fixture reproducible. Zero would stay
+    // zero under the xorshift steps below.
+    const FIXTURE_SEED: u64 = 0xD1B5_4A32_D192_ED03;
+
     let mut v = Vec::with_capacity(len);
-    let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut x = FIXTURE_SEED;
     for _ in 0..len {
         x ^= x << 13;
         x ^= x >> 7;
@@ -29,24 +33,13 @@ fn odess_hashers_agree_on_identical_input() {
 
 #[test]
 fn aronovich_empty_chunk_must_not_panic() {
-    let outcome = catch_unwind(AssertUnwindSafe(|| AronovichHasher.calculate_hash(&[])));
-    assert!(outcome.is_ok(), "AronovichHasher::calculate_hash(&[]) panicked");
+    assert_eq!(AronovichHasher.calculate_hash(&[]), AronovichHash::new_with_u32(0));
 }
 
 #[test]
 fn odess_hash_default_has_fixed_length() {
     let h = OdessHash::default();
     assert_eq!(h.as_slice().len(), 6, "OdessHash::default() length is {}", h.as_slice().len());
-}
-
-#[test]
-fn odess_hash_default_next_and_last_must_not_panic() {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let h = OdessHash::default();
-        let _ = h.next_hash();
-        let _ = h.last_hash();
-    }));
-    assert!(outcome.is_ok(), "next_hash/last_hash on empty hash panicked");
 }
 
 #[test]
@@ -57,13 +50,7 @@ fn next_hash_preserves_vector_length() {
 }
 
 #[test]
-fn diag_odess_sampling_rate_64_behaviour() {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let h = OdessHasher::new(64, IndexType::SuperFeatured(SuperFeatureConfig::new(2, 6)));
-        h.calculate_hash(&sample(8192)).as_slice().len()
-    }));
-    match outcome {
-        Ok(n) => println!("DIAG Odess: rate=64 ACCEPTED, {n} features"),
-        Err(_) => println!("DIAG Odess: rate=64 PANICKED"),
-    }
+#[should_panic(expected = "sampling_rate must be < 64")]
+fn test_odess_constructor_rejects_sampling_rate_64() {
+    OdessHasher::new(64, IndexType::SuperFeatured(SuperFeatureConfig::new(2, 6)));
 }

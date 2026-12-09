@@ -3,18 +3,24 @@ use crate::odess_hasher::IndexType::SuperFeatured;
 use crate::{SBCHash, SBCHasher};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+/// Number of components in the default Odess super-feature configuration.
 pub const SUPER_FEATURES_NUM: usize = 6;
 
-pub const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+// SplitMix64 constants from https://prng.di.unimi.it/splitmix64.c.
+const STATE_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
+const FIRST_MIX_MULTIPLIER: u64 = 0xBF58_476D_1CE4_E5B9;
+const SECOND_MIX_MULTIPLIER: u64 = 0x94D0_49BB_1331_11EB;
 
 fn deterministic_coefficients(count: usize, seed: u64) -> Vec<u64> {
     let mut state = seed;
     (0..count)
         .map(|_| {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            state = state.wrapping_add(STATE_INCREMENT);
             let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z = (z ^ (z >> 30)).wrapping_mul(FIRST_MIX_MULTIPLIER);
+            z = (z ^ (z >> 27)).wrapping_mul(SECOND_MIX_MULTIPLIER);
             z ^ (z >> 31)
         })
         .collect()
@@ -94,6 +100,8 @@ pub struct OdessHash {
     hash: Vec<u64>,
 }
 
+// SBCHash requires Default. This is the zero value in the default
+// six-component hash space and serves as a valid starting key.
 impl Default for OdessHash {
     fn default() -> Self {
         Self { hash: vec![0u64; SUPER_FEATURES_NUM] }
@@ -128,7 +136,7 @@ impl SBCHash for OdessHash {
                 return Self { hash };
             }
         }
-        Self { hash: vec![0u64; self.hash.len()] }
+        Self { hash }
     }
 
     fn last_hash(&self) -> Self {
@@ -140,7 +148,7 @@ impl SBCHash for OdessHash {
                 return Self { hash };
             }
         }
-        Self { hash: vec![u64::MAX; self.hash.len()] }
+        Self { hash }
     }
 
     fn get_key_for_graph_clusterer(&self) -> u32 {
@@ -228,14 +236,42 @@ impl OdessHasher {
         Self::with_seed(sampling_rate, index_type, DEFAULT_SEED)
     }
 
+    /// Creates a hasher with reproducible coefficients derived from `seed`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sampling rate or feature count is invalid.
     pub fn with_seed(sampling_rate: u64, index_type: IndexType, seed: u64) -> Self {
         assert!(sampling_rate < 64, "sampling_rate must be < 64, got {sampling_rate}");
         let features_num = match &index_type {
-            IndexType::SuperFeatured(sf_cfg) => sf_cfg.sf_num * sf_cfg.groups,
+            IndexType::SuperFeatured(sf_cfg) => {
+                sf_cfg.sf_num.checked_mul(sf_cfg.groups).expect("feature count overflow")
+            }
             IndexType::RawFeatured(rf_num) => *rf_num,
         };
         assert!(features_num > 0, "features_num must be > 0");
         let linear_coefficients = deterministic_coefficients(features_num, seed);
         OdessHasher { sampling_rate, linear_coefficients, index_type, features_num }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adjacent_hashes_propagate_carry_and_borrow() {
+        let before = OdessHash { hash: vec![u64::MAX, u64::MAX, 7, 9] };
+        let after = OdessHash { hash: vec![0, 0, 8, 9] };
+        assert_eq!(before.next_hash(), after);
+        assert_eq!(after.last_hash(), before);
+    }
+
+    #[test]
+    fn test_adjacent_hashes_wrap_at_both_ends() {
+        let min = OdessHash { hash: vec![0; 4] };
+        let max = OdessHash { hash: vec![u64::MAX; 4] };
+        assert_eq!(min.last_hash(), max);
+        assert_eq!(max.next_hash(), min);
     }
 }

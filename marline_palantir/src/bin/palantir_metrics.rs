@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn test_original_benchmark_configurations_accept_input() {
+    fn test_original_benchmark_configurations_process_a_fixture() {
         let dir =
             std::env::temp_dir().join(format!("marline-metrics-config-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -639,8 +639,11 @@ mod tests {
             .collect();
         fs::remove_dir_all(dir).unwrap();
 
-        for outcome in outcomes {
-            assert_eq!(outcome.unwrap().orig_mb, data.len() as f64 / MIB);
+        let expected_mib = data.len() as f64 / MIB;
+        for (name, outcome) in names.iter().zip(outcomes) {
+            let outcome = outcome.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(outcome.orig_mb, expected_mib, "{name}: input size");
+            assert_eq!(outcome.stored_mb, expected_mib, "{name}: stored size");
         }
     }
 }
