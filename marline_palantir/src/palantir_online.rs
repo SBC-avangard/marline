@@ -756,6 +756,46 @@ mod tests {
     }
 
     #[test]
+    fn test_indexed_base_missing_from_cache_is_corruption() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 31);
+        online.write(&v1).unwrap();
+        // The SF index still points at v1's chunks, but their bytes are gone.
+        online.bases.clear();
+
+        let result = online.write(&edited(&v1));
+
+        assert!(matches!(result, Err(PalantirError::CorruptStore(_))), "got {result:?}");
+    }
+
+    #[test]
+    fn test_read_of_damaged_block_is_compression_error() {
+        let mut online = online();
+        online.store.insert([3; 32], StoredBlock::Independent(b"not a zstd frame".to_vec()));
+
+        assert!(matches!(online.read_chunk(&[3; 32]), Err(PalantirError::Compression(_))));
+    }
+
+    #[test]
+    fn test_duplicate_of_delta_does_not_become_base() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 32);
+        let v2 = edited(&v1);
+        online.write(&v1).unwrap();
+        online.write(&v2).unwrap();
+        assert!(online.delta_stored > 0, "version 2 must produce deltas");
+
+        let r2 = online.write(&v2).unwrap(); // only duplicates, some of them deltas
+
+        for hash in &r2 {
+            if matches!(online.store.get(hash), Some(StoredBlock::Delta { .. })) {
+                assert!(!online.bases.contains_key(hash), "a delta must never be cached as a base");
+            }
+        }
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
     fn test_duplicate_keeps_base_alive() {
         let mut online = online_with_lifetime(2);
         let v1 = random_bytes(4 * MB, 21);
