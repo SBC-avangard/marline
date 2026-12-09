@@ -857,13 +857,19 @@ mod tests {
             online.store.values().all(|b| matches!(b, StoredBlock::Independent(_))),
             "rejected deltas must be stored as independent blocks"
         );
+        // Same checks as `assert_restores`, plus base membership, reading every
+        // chunk only once.
         for (recipe, data) in [(&r1, &v1), (&r2, &v2)] {
+            let mut offset = 0;
             for hash in recipe {
-                if online.read_chunk(hash).unwrap().len() > CHUNK_MIN_SIZE {
+                let chunk = online.read_chunk(hash).unwrap();
+                assert!(data[offset..].starts_with(&chunk), "chunk at offset {offset} differs");
+                if chunk.len() > CHUNK_MIN_SIZE {
                     assert!(online.bases.contains_key(hash), "rejected chunk must become a base");
                 }
+                offset += chunk.len();
             }
-            assert_restores(&online, recipe, data);
+            assert_eq!(offset, data.len());
         }
     }
 
