@@ -74,27 +74,6 @@ impl Read for FilesReader {
     }
 }
 
-/// How a kernel version is fed to the pipeline.
-#[derive(Clone, Copy)]
-enum Mode {
-    /// Whole kernel loaded in memory, `write`, in-pass features.
-    Opt,
-    /// Whole kernel loaded in memory, `write`, features recomputed per chunk.
-    Naive,
-    /// Files streamed from disk through `write_stream`; the timing includes reading.
-    Stream,
-}
-
-impl Mode {
-    fn name(self) -> &'static str {
-        match self {
-            Mode::Opt => "opt",
-            Mode::Naive => "naive",
-            Mode::Stream => "stream",
-        }
-    }
-}
-
 fn main() {
     let base = match std::env::var_os("MARLINE_DATA_DIR") {
         Some(v) => PathBuf::from(v),
@@ -134,7 +113,10 @@ fn main() {
     const TIERS: [u32; 3] = [4, 3, 2];
 
     for run in 0..runs {
-        for mode in [Mode::Opt, Mode::Naive, Mode::Stream] {
+        // (name, recompute features per chunk, stream files from disk)
+        for &(mode, naive, stream) in
+            &[("opt", false, false), ("naive", true, false), ("stream", false, true)]
+        {
             let sf_gen = PalantirHasher::new(7, TIERS.to_vec());
             let mut online = PalantirOnline::new(
                 sf_gen,
@@ -143,7 +125,7 @@ fn main() {
                 LifecycleManager::<3>::default_configs(),
                 Default::default(),
             );
-            online.set_naive(matches!(mode, Mode::Naive));
+            online.set_naive(naive);
 
             let mut orig_total: usize = 0;
             for &(group, version) in &kernels {
@@ -151,20 +133,17 @@ fn main() {
                 let size = total_size(&paths);
                 orig_total += size;
 
-                let elapsed = match mode {
-                    Mode::Opt | Mode::Naive => {
-                        let data = load_kernel(&paths);
-                        let start = Instant::now();
-                        online.write(&data).unwrap();
-                        online.finish_version().unwrap();
-                        start.elapsed()
-                    }
-                    Mode::Stream => {
-                        let start = Instant::now();
-                        online.write_stream(FilesReader::new(paths)).unwrap();
-                        online.finish_version().unwrap();
-                        start.elapsed()
-                    }
+                let elapsed = if stream {
+                    let start = Instant::now();
+                    online.write_stream(FilesReader::new(paths)).unwrap();
+                    online.finish_version().unwrap();
+                    start.elapsed()
+                } else {
+                    let data = load_kernel(&paths);
+                    let start = Instant::now();
+                    online.write(&data).unwrap();
+                    online.finish_version().unwrap();
+                    start.elapsed()
                 };
 
                 let stored = online.bytes_stored();
@@ -175,13 +154,13 @@ fn main() {
 
                 println!(
                     "run={} {} {:<6} {:<12} {:<9.2}MiB  {:<7.2}s  {:<8.2}MiB/s  stored={:<9.2}MiB  dedup={:.4}",
-                    run, group, mode.name(), version, kernel_mib, elapsed.as_secs_f64(), mbps, stored_mib, dedup
+                    run, group, mode, version, kernel_mib, elapsed.as_secs_f64(), mbps, stored_mib, dedup
                 );
                 csv.push_str(&format!(
                     "{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
                     run,
                     group,
-                    mode.name(),
+                    mode,
                     version,
                     kernel_mib,
                     elapsed.as_secs_f64(),
