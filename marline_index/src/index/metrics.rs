@@ -132,18 +132,29 @@ mod tests {
     }
 
     #[test]
-    fn update_and_clean_removes_entries_matching_cleanup() {
+    fn update_and_clean_checks_the_updated_value() {
         let m = MetricsMap::new();
         m.set_metric(&1, 1);
-        m.set_metric(&2, 5);
+        m.set_metric(&2, 7); // passes the threshold only after the update
         m.set_metric(&3, 10);
 
-        // Increment all metrics by 1, remove those > 7
+        let mut removed = m.update_and_clean(&mut |m: &mut Metric| *m += 1, &|m: Metric| m > 7);
+        removed.sort();
+
+        assert!(removed == [2, 3], "keys 2 and 3 end above 7 after the update");
+        assert_eq!(m.get_metric(&1), Some(2));
+        assert_eq!(m.get_metric(&2), None);
+        assert_eq!(m.get_metric(&3), None);
+    }
+
+    #[test]
+    fn update_and_clean_with_nothing_expired_returns_empty() {
+        let m = MetricsMap::new();
+        m.set_metric(&1, 1);
+
         let removed = m.update_and_clean(&mut |m: &mut Metric| *m += 1, &|m: Metric| m > 7);
 
-        assert!(removed == [3], "only key 3 crossed the cleanup threshold");
+        assert!(removed.is_empty(), "nothing crosses the threshold");
         assert_eq!(m.get_metric(&1), Some(2));
-        assert_eq!(m.get_metric(&2), Some(6));
-        assert_eq!(m.get_metric(&3), None);
     }
 }
