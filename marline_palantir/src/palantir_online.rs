@@ -452,7 +452,7 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
     /// A manifest is the encoder's index of a base (for gdelta, word hash →
     /// offset), built once when the base is stored and reused by every delta
     /// against it. Without one the encoder rebuilds the index on each encode.
-    /// A manifest costs one extra scan per base and memory: about 34× the base
+    /// A manifest costs one extra scan per base and memory: 20–40× the base
     /// size for gdelta. Encoders without manifest support ignore this setting.
     /// Off by default.
     pub fn set_manifests(&mut self, manifests: bool) {
