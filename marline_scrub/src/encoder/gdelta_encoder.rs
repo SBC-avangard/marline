@@ -215,6 +215,23 @@ impl Encoder for GdeltaEncoder {
     }
 }
 
+impl GdeltaEncoder {
+    /// Encodes a raw Gdelta relative to the given base.
+    pub fn encode_data(&self, new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
+        gdelta_diff(new_chunk, base_chunk)
+    }
+
+    /// Encodes a raw Gdelta using a precomputed table of offsets.
+    pub fn encode_data_with_manifest(
+        &self,
+        new_chunk: &[u8],
+        base_chunk: &[u8],
+        manifest: &HashMap<u64, u32>,
+    ) -> Vec<u8> {
+        gdelta_diff_new(new_chunk, base_chunk, manifest)
+    }
+}
+
 /// Compute delta between `new_chunk` and `base_chunk` using gdelta algorithm.
 /// Returns delta as byte vector (INSERT/COPY instructions).
 pub fn gdelta_diff(new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {

@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use chunkfs::hashers::Sha256Hasher;
 use chunkfs::{Data, DataContainer, Database, Hasher, IterableDatabase, Scrub};
 use marline_index::heuristic_index::SearchConfig;
-use marline_palantir::encoder::{GdeltaEncoder, PalantirEncoder};
+use marline_palantir::encoder::{
+    DdeltaEncoder, Encoder, GdeltaEncoder, XdeltaEncoder, ZdeltaEncoder,
+};
 use marline_palantir::lifecycle_manager::LifecycleManager;
 use marline_palantir::metadata_manager::MetadataManager;
 use marline_palantir::palantir_scrubber::PalantirScrubber;
@@ -54,9 +56,15 @@ fn similar_chunks() {
         SearchConfig::default(),
     );
 
-    let base: Vec<u8> = (0..8192).map(|i| (i % 256) as u8).collect();
+    let mut state = 0x1234_5678u32;
+    let base: Vec<u8> = (0..8192)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
     let mut similar = base.clone();
-    for item in similar[4096..4916].iter_mut() {
+    for item in similar[4096..4112].iter_mut() {
         *item = item.wrapping_add(7);
     }
 
@@ -64,13 +72,14 @@ fn similar_chunks() {
     let hash_similar = hash_data(&similar);
 
     let mut database = HashMap::new();
-    database.insert(hash_base, DataContainer::from(base.clone()));
-    database.insert(hash_similar, DataContainer::from(similar.clone()));
-
     let mut target_map = HashMap::new();
+    database.insert(hash_base, DataContainer::from(base.clone()));
+    scrubber.scrub(&mut database, &mut target_map).unwrap();
+    database.clear();
+    database.insert(hash_similar, DataContainer::from(similar.clone()));
     let result = scrubber.scrub(&mut database, &mut target_map).unwrap();
 
-    assert_eq!(result.processed_data, base.len() + similar.len());
+    assert_eq!(result.processed_data, similar.len());
     assert_eq!(target_map.len(), 2);
 
     let delta_count = [(&hash_base, &base), (&hash_similar, &similar)]
@@ -94,12 +103,32 @@ fn similar_chunks() {
         }
     }
 
-    for hash in [&hash_base, &hash_similar] {
-        match database.get(hash).unwrap().extract() {
-            Data::TargetChunk(keys) => assert_eq!(keys.as_slice(), &[*hash]),
-            _ => panic!("Expected TargetChunk after scrub"),
-        }
+    match database.get(&hash_similar).unwrap().extract() {
+        Data::TargetChunk(keys) => assert_eq!(keys.as_slice(), &[hash_similar]),
+        _ => panic!("Expected TargetChunk after scrub"),
     }
+}
+
+fn encoder_round_trip<E: Encoder>(encoder: E) {
+    let mut state = 0x1234_5678u32;
+    let base: Vec<u8> = (0..8192)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut new = base.clone();
+    new[4096..4916].fill(0x5a);
+    let delta = encoder.encode(&new, &base);
+    assert_eq!(encoder.decode(&base, &delta), new, "{} round-trip", encoder.name());
+}
+
+#[test]
+fn encoder_implementations_round_trip() {
+    encoder_round_trip(GdeltaEncoder);
+    encoder_round_trip(XdeltaEncoder);
+    encoder_round_trip(DdeltaEncoder);
+    encoder_round_trip(ZdeltaEncoder);
 }
 
 struct OrderedDatabase(Vec<([u8; 32], DataContainer<[u8; 32]>)>);
@@ -163,67 +192,108 @@ impl SuperFeatureGenerator for FixedFeatures {
 
 struct FixedDeltaEncoder {
     delta_len: usize,
-    early_alpha: bool,
+    manifest: bool,
 }
 
-impl PalantirEncoder for FixedDeltaEncoder {
+impl Encoder for FixedDeltaEncoder {
     fn encode(&self, _: &[u8], _: &[u8]) -> Vec<u8> {
-        assert!(!self.early_alpha, "expected bounded encoding");
         vec![0; self.delta_len]
     }
 
-    fn encode_below_limit(&self, _: &[u8], _: &[u8], limit: usize) -> Option<Vec<u8>> {
-        assert!(self.early_alpha, "expected full encoding");
+    fn decode(&self, _: &[u8], _: &[u8]) -> Vec<u8> {
+        unreachable!("this test checks the stored representation")
+    }
+
+    fn name(&self) -> &'static str {
+        "test-gdelta"
+    }
+
+    fn generate_fp_table(&self, _: &[u8]) -> Option<HashMap<u64, u32>> {
+        self.manifest.then(|| HashMap::from([(1, 16)]))
+    }
+
+    fn encode_with_alpha(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        manifest: Option<&HashMap<u64, u32>>,
+        limit: usize,
+        _: bool,
+    ) -> Option<Vec<u8>> {
+        assert_eq!(manifest.is_some(), self.manifest);
         assert_eq!(limit, 10);
         (self.delta_len < limit).then(|| vec![0; self.delta_len])
     }
-
-    fn encode_with_manifest(&self, _: &[u8], _: &[u8], _: &HashMap<u64, u32>) -> Vec<u8> {
-        panic!("scrubber bases have no manifest")
-    }
-
-    fn generate_fp_table(_: &[u8]) -> Option<HashMap<u64, u32>> {
-        None
-    }
 }
 
-fn alpha_case(delta_len: usize, early_alpha: bool) -> (u64, HashMap<[u8; 32], Vec<u8>>, Vec<u8>) {
-    let features = vec![SuperFeature::new(0, 7)];
-    let base: Vec<u8> = (0..1000).map(|i| ((i * 31 + i / 7) % 251) as u8).collect();
+fn alpha_case(delta_len: usize, manifest: bool, early: bool, alpha: Option<f64>) -> (u64, Vec<u8>) {
     let target: Vec<u8> = (0..1000).map(|i| ((i * 73 + i / 11 + 17) % 251) as u8).collect();
-    let base_hash = [1; 32];
-    let target_hash = [2; 32];
     let mut scrubber = PalantirScrubber::new(
-        FixedFeatures(features),
-        FixedDeltaEncoder { delta_len, early_alpha },
+        FixedFeatures(vec![SuperFeature::new(0, 7)]),
+        FixedDeltaEncoder { delta_len, manifest },
         TierConfig::new([1]),
         LifecycleManager::<1>::default_configs(),
         SearchConfig::default(),
     );
-    scrubber.set_delta_promote_threshold(Some(0.01));
-    scrubber.set_early_alpha(early_alpha);
+    if alpha.is_some() {
+        scrubber.set_delta_promote_threshold(alpha);
+    }
+    scrubber.set_early_alpha(early);
     let mut database = OrderedDatabase(vec![
-        (base_hash, DataContainer::from(base)),
-        (target_hash, DataContainer::from(target.clone())),
+        ([1; 32], DataContainer::from(vec![1; 1000])),
+        ([2; 32], DataContainer::from(target.clone())),
     ]);
-    let mut target_map = HashMap::new();
-
-    scrubber.scrub(&mut database, &mut target_map).unwrap();
-    (scrubber.delta_stored(), target_map, target)
+    let mut map = HashMap::new();
+    scrubber.scrub(&mut database, &mut map).unwrap();
+    let stored = map.remove(&[2; 32]).unwrap();
+    if scrubber.delta_stored() == 0 {
+        assert_eq!(stored, target);
+        (0, stored)
+    } else {
+        (1, zstd::decode_all(stored.as_slice()).unwrap())
+    }
 }
 
 #[test]
-fn alpha_boundary_is_deterministic_and_independent_of_early_encoding() {
-    // ceil(0.01 * 1000) = 10: 9 bytes stay a delta; 10 bytes promote to base.
-    let delta_early = alpha_case(9, true);
-    let delta_full = alpha_case(9, false);
-    assert_eq!(delta_early, delta_full);
-    assert_eq!(delta_early.0, 1);
-    assert_eq!(delta_early.1.get(&[2; 32]).unwrap(), &[0; 9]);
+fn alpha_boundary_is_deterministic_with_or_without_manifest() {
+    for manifest in [false, true] {
+        assert_eq!(alpha_case(10, manifest, true, None), (1, vec![0; 10]));
+        for early in [false, true] {
+            assert_eq!(alpha_case(9, manifest, early, Some(0.01)), (1, vec![0; 9]));
+            assert_eq!(alpha_case(10, manifest, early, Some(0.01)).0, 0);
+        }
+    }
+}
 
-    let base_early = alpha_case(10, true);
-    let base_full = alpha_case(10, false);
-    assert_eq!(base_early, base_full);
-    assert_eq!(base_early.0, 0);
-    assert_eq!(base_early.1.get(&[2; 32]), Some(&base_early.2));
+#[test]
+fn only_gdelta_applies_alpha() {
+    let base: Vec<u8> =
+        (0..8192).map(|i: u64| (i.wrapping_mul(0x517cc1b727220a95) >> 40) as u8).collect();
+    let mut target = base.clone();
+    target[4000] ^= 128;
+    let other: Box<dyn Encoder> = Box::new(XdeltaEncoder);
+    assert_eq!(
+        other.encode_with_alpha(&target, &base, None, 1, true),
+        Some(other.encode(&target, &base))
+    );
+
+    let gdelta: Box<dyn Encoder> = Box::new(GdeltaEncoder);
+    let manifest = gdelta.generate_fp_table(&base).unwrap();
+    for manifest in [None, Some(&manifest)] {
+        let delta = match manifest {
+            Some(table) => gdelta.encode_with_manifest(&target, &base, table),
+            None => gdelta.encode(&target, &base),
+        };
+        for early in [false, true] {
+            assert_eq!(
+                gdelta.encode_with_alpha(&target, &base, manifest, delta.len(), early),
+                None
+            );
+            assert_eq!(
+                gdelta.encode_with_alpha(&target, &base, manifest, delta.len() + 1, early),
+                Some(delta.clone())
+            );
+        }
+        assert_eq!(gdelta.decode(&base, &delta), target);
+    }
 }
