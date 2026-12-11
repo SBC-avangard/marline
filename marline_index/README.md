@@ -34,3 +34,45 @@ features that must be removed from posting lists.
 
 The crate currently provides in-memory storage only; persistence and recovery
 are outside its scope.
+
+## Throughput benchmark
+
+Run `cargo bench -p marline_index --bench throughput` with `xz` on your
+`PATH`. It selects 14 kernel versions by default. Use
+`MARLINE_BENCH_DATASET_LIMIT` to set a different count, including the query
+version. The benchmark uses local `linux-*.tar.xz` archives from
+`datasets/archives` first, then fills remaining slots from the pinned
+kernel.org preset. It reuses cached archives and downloads only missing
+ones with `curl`, falling back to `wget`. Verified downloads are cached
+under `datasets/archives/kernel.org`. The full preset is about 1.7 GiB.
+The selected versions are sorted by version number and the last one is
+used for queries.
+
+Set `MARLINE_BENCH_DATASET_DIR` to use a different directory for local
+archives and the download cache. From the repository root:
+
+```sh
+MARLINE_BENCH_DATASET_DIR="$PWD/datasets/archives" MARLINE_BENCH_DATASET_LIMIT=3 \
+  cargo bench -p marline_index --bench throughput
+```
+
+Set `MARLINE_BENCH_INSERT_ORDER=sequential` to insert the selected chunks
+one kernel version at a time, oldest first. The default `round-robin`
+alternates between versions. Both modes select the same chunks when the
+index entry limit applies.
+
+Set `MARLINE_BENCH_LINEAR=1` to enable `sampled_query_scan`. The linear,
+inverted, and heuristic indexes use the same entries from all selected
+versions except the latest. Each index runs the same evenly spaced sample
+of up to 256 chunks from the latest selected version. Throughput uses the
+total size of those sampled chunks. Use `MARLINE_BENCH_DATASET_LIMIT` to
+control the workload size. To compare the three indexes using two versions
+in the index and a third for queries:
+
+```sh
+MARLINE_BENCH_LINEAR=1 MARLINE_BENCH_DATASET_LIMIT=3 \
+  cargo bench -p marline_index --bench throughput -- '^sampled_query_scan/'
+```
+
+Criterion keys build baselines by the indexed sketches and their chunk sizes.
+Lookup baselines also depend on the query version, sketches, and chunk sizes.

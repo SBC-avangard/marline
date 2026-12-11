@@ -215,17 +215,62 @@ impl Default for OdessHasher {
 
 impl OdessHasher {
     pub fn new(sampling_rate: u64, index_type: IndexType) -> Self {
+        Self::with_coefficients(sampling_rate, index_type, rand::random)
+    }
+
+    /// Creates a hasher with deterministic coefficients derived from `seed`.
+    pub fn new_with_seed(sampling_rate: u64, index_type: IndexType, seed: u64) -> Self {
+        let mut state = seed;
+        Self::with_coefficients(sampling_rate, index_type, || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = state;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^ (value >> 31)
+        })
+    }
+
+    fn with_coefficients(
+        sampling_rate: u64,
+        index_type: IndexType,
+        mut next_coefficient: impl FnMut() -> u64,
+    ) -> Self {
         let features_num = match &index_type {
             IndexType::SuperFeatured(sf_cfg) => sf_cfg.sf_num * sf_cfg.groups,
             IndexType::RawFeatured(rf_num) => *rf_num,
         };
 
-        let mut linear_coefficients = Vec::with_capacity(features_num);
-
-        for _ in 0..features_num {
-            linear_coefficients.push(rand::random::<u64>());
-        }
+        let linear_coefficients = (0..features_num).map(|_| next_coefficient()).collect();
 
         OdessHasher { sampling_rate, linear_coefficients, index_type, features_num }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexType, OdessHasher, SuperFeatureConfig};
+    use crate::{SBCHash, SBCHasher};
+
+    #[test]
+    fn test_same_seed_reproduces_odess_sketch() {
+        let index_type = || IndexType::SuperFeatured(SuperFeatureConfig::new(2, 6));
+        let first = OdessHasher::new_with_seed(7, index_type(), 42);
+        let second = OdessHasher::new_with_seed(7, index_type(), 42);
+        let chunk: Vec<u8> = (0..=u8::MAX).cycle().take(4096).collect();
+
+        assert_eq!(first.linear_coefficients, second.linear_coefficients);
+        assert_eq!(
+            first.calculate_hash(&chunk).as_slice(),
+            second.calculate_hash(&chunk).as_slice()
+        );
+    }
+
+    #[test]
+    fn test_different_seeds_produce_different_coefficients() {
+        let index_type = || IndexType::SuperFeatured(SuperFeatureConfig::new(2, 6));
+        let first = OdessHasher::new_with_seed(7, index_type(), 42);
+        let second = OdessHasher::new_with_seed(7, index_type(), 43);
+
+        assert_ne!(first.linear_coefficients, second.linear_coefficients);
     }
 }
