@@ -72,6 +72,10 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
         None
     }
 
+    pub(crate) fn record_match(&self, tier: TierID, candidate: &BlockID<H>, accepted: bool) {
+        self.sf_tables[tier as usize].record_match(candidate, accepted);
+    }
+
     /// Add the block: FP + SF for all tiers
     pub fn add_block(
         &mut self,
@@ -173,6 +177,10 @@ impl<H: ChunkHash + Send + Sync> AnySFTable<H> {
             12 => Some(Self::T12(SFTable::new(config.clone()))),
             _ => None,
         }
+    }
+
+    fn record_match(&self, candidate: &BlockID<H>, accepted: bool) {
+        any_sf_method!(self, record_match(candidate, accepted))
     }
 
     pub fn nearest(&self, features: &[SuperFeature]) -> Option<BlockID<H>> {

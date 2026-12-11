@@ -25,12 +25,40 @@ impl Encoder for GdeltaEncoder {
         "gdelta"
     }
 
+    fn encode_with_alpha(
+        &self,
+        new_chunk: &[u8],
+        base_chunk: &[u8],
+        manifest: Option<&HashMap<u64, u32>>,
+        limit: usize,
+        early: bool,
+    ) -> Option<Vec<u8>> {
+        if early {
+            return match manifest {
+                Some(manifest) => marline_scrub::encoder::gdelta_diff_new_below_limit(
+                    new_chunk, base_chunk, manifest, limit,
+                ),
+                None => {
+                    marline_scrub::encoder::gdelta_diff_below_limit(new_chunk, base_chunk, limit)
+                }
+            };
+        }
+        let delta = match manifest {
+            Some(manifest) => self.encode_with_manifest(new_chunk, base_chunk, manifest),
+            None => self.encode(new_chunk, base_chunk),
+        };
+        (delta.len() < limit).then_some(delta)
+    }
+
     fn decode(&self, base_chunk: &[u8], delta: &[u8]) -> Vec<u8> {
         GdeltaDecoder::new(false).decode_chunk(base_chunk.to_vec(), delta)
     }
 
     fn generate_fp_table(&self, base_chunk: &[u8]) -> Option<HashMap<u64, u32>> {
         let word_size = 16;
+        if base_chunk.len() < word_size {
+            return None;
+        }
         let move_bts = 64 / word_size;
         let mask_bts = (base_chunk.len() as f64).log2() as usize;
         let mut word_hash_offsets = HashMap::with_capacity(base_chunk.len());

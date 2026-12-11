@@ -237,6 +237,7 @@ struct RunParams {
     cdc_min: usize,
     cdc_avg: usize,
     cdc_max: usize,
+    alpha: Option<f64>,
 }
 
 struct RunOutcome {
@@ -298,8 +299,9 @@ fn run_timeline<const N: usize>(
         Some(fn_val) => TierConfig::with_features_num(arr, fn_val),
         None => TierConfig::new(arr),
     };
-    let scrubber =
+    let mut scrubber =
         PalantirScrubber::new(hasher, build_encoder(encoder), tier_config, lifecycle, sc.clone());
+    scrubber.set_delta_promote_threshold(params.alpha);
     let shared = Rc::new(RefCell::new(scrubber));
 
     let database: Db = HashMap::new();
@@ -531,20 +533,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut writer = csv::Writer::from_path(&cli.out)?;
 
+    let alpha = std::env::var("MARLINE_ALPHA")
+        .ok()
+        .map(|value| value.parse::<f64>())
+        .transpose()
+        .map_err(|error| format!("invalid MARLINE_ALPHA: {error}"))?
+        .filter(|alpha| alpha.is_finite() && *alpha > 0.0);
     let params = RunParams {
         sampling_rate: cli.sampling_rate,
         cdc_min: cli.cdc_min,
         cdc_avg: cli.cdc_avg,
         cdc_max: cli.cdc_max,
+        alpha,
     };
 
     eprintln!(
-        "regime={:?} cases={} tiers={} encoders={} search_configs={} out={}",
+        "regime={:?} cases={} tiers={} encoders={} search_configs={} alpha={:?} out={}",
         cli.regime,
         cases.len(),
         tiers.len(),
         cli.encoders.iter().map(|e| e.name()).collect::<Vec<_>>().join(","),
         search_configs.len(),
+        params.alpha,
         cli.out.display()
     );
 

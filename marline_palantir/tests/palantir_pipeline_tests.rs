@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 
 use chunkfs::hashers::Sha256Hasher;
-use chunkfs::{Data, DataContainer, Hasher, Scrub};
+use chunkfs::{Data, DataContainer, Database, Hasher, IterableDatabase, Scrub};
 use marline_index::heuristic_index::SearchConfig;
-use marline_palantir::encoder::GdeltaEncoder;
-use marline_palantir::encoder::{DdeltaEncoder, Encoder, XdeltaEncoder, ZdeltaEncoder};
+use marline_palantir::encoder::{
+    DdeltaEncoder, Encoder, GdeltaEncoder, XdeltaEncoder, ZdeltaEncoder,
+};
 use marline_palantir::lifecycle_manager::LifecycleManager;
 use marline_palantir::metadata_manager::MetadataManager;
 use marline_palantir::palantir_scrubber::PalantirScrubber;
 use marline_palantir::sf_generator::{PalantirHasher, SuperFeatureGenerator};
-use marline_palantir::types::{BlockID, Chunk, TierConfig};
+use marline_palantir::types::{BlockID, Chunk, SuperFeature, TierConfig};
+use std::io;
 
 fn hash_data(data: &[u8]) -> [u8; 32] {
     Sha256Hasher::default().hash(data)
@@ -127,4 +129,193 @@ fn encoder_implementations_round_trip() {
     encoder_round_trip(XdeltaEncoder);
     encoder_round_trip(DdeltaEncoder);
     encoder_round_trip(ZdeltaEncoder);
+}
+
+struct OrderedDatabase(Vec<([u8; 32], DataContainer<[u8; 32]>)>);
+
+impl Database<[u8; 32], DataContainer<[u8; 32]>> for OrderedDatabase {
+    fn insert(&mut self, key: [u8; 32], value: DataContainer<[u8; 32]>) -> io::Result<()> {
+        if let Some((_, existing)) = self.0.iter_mut().find(|(existing, _)| *existing == key) {
+            *existing = value;
+        } else {
+            self.0.push((key, value));
+        }
+        Ok(())
+    }
+
+    fn get(&self, key: &[u8; 32]) -> io::Result<DataContainer<[u8; 32]>> {
+        self.0
+            .iter()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "key not found"))
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.0.iter().any(|(existing, _)| existing == key)
+    }
+}
+
+impl IterableDatabase<[u8; 32], DataContainer<[u8; 32]>> for OrderedDatabase {
+    fn iterator(&self) -> Box<dyn Iterator<Item = (&[u8; 32], &DataContainer<[u8; 32]>)> + '_> {
+        Box::new(self.0.iter().map(|(key, value)| (key, value)))
+    }
+
+    fn iterator_mut(
+        &mut self,
+    ) -> Box<dyn Iterator<Item = (&[u8; 32], &mut DataContainer<[u8; 32]>)> + '_> {
+        Box::new(self.0.iter_mut().map(|(key, value)| (&*key, value)))
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.0.clear();
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct FixedFeatures(Vec<SuperFeature>);
+
+impl SuperFeatureGenerator for FixedFeatures {
+    fn generate(&self, _: &Chunk) -> Vec<SuperFeature> {
+        self.0.clone()
+    }
+
+    fn generate_with_table(&self, chunk: &Chunk) -> (Vec<SuperFeature>, HashMap<u32, u32>) {
+        (self.generate(chunk), HashMap::new())
+    }
+
+    fn generate_from_raw(&self, _: &[u32]) -> Vec<SuperFeature> {
+        self.0.clone()
+    }
+}
+
+struct FixedDeltaEncoder {
+    delta_len: usize,
+    manifest: bool,
+}
+
+impl Encoder for FixedDeltaEncoder {
+    fn encode(&self, _: &[u8], _: &[u8]) -> Vec<u8> {
+        vec![0; self.delta_len]
+    }
+
+    fn decode(&self, _: &[u8], _: &[u8]) -> Vec<u8> {
+        unreachable!("this test checks the stored representation")
+    }
+
+    fn name(&self) -> &'static str {
+        "test-gdelta"
+    }
+
+    fn generate_fp_table(&self, _: &[u8]) -> Option<HashMap<u64, u32>> {
+        self.manifest.then(|| HashMap::from([(1, 16)]))
+    }
+
+    fn encode_with_alpha(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        manifest: Option<&HashMap<u64, u32>>,
+        limit: usize,
+        _: bool,
+    ) -> Option<Vec<u8>> {
+        assert_eq!(manifest.is_some(), self.manifest);
+        assert_eq!(limit, 10);
+        (self.delta_len < limit).then(|| vec![0; self.delta_len])
+    }
+}
+
+fn alpha_case(delta_len: usize, manifest: bool, early: bool, alpha: Option<f64>) -> (u64, Vec<u8>) {
+    let target: Vec<u8> = (0..1000).map(|i| ((i * 73 + i / 11 + 17) % 251) as u8).collect();
+    let mut scrubber = PalantirScrubber::new(
+        FixedFeatures(vec![SuperFeature::new(0, 7)]),
+        FixedDeltaEncoder { delta_len, manifest },
+        TierConfig::new([1]),
+        LifecycleManager::<1>::default_configs(),
+        SearchConfig::default(),
+    );
+    if alpha.is_some() {
+        scrubber.set_delta_promote_threshold(alpha);
+    }
+    scrubber.set_early_alpha(early);
+    let mut database = OrderedDatabase(vec![
+        ([1; 32], DataContainer::from(vec![1; 1000])),
+        ([2; 32], DataContainer::from(target.clone())),
+    ]);
+    let mut map = HashMap::new();
+    scrubber.scrub(&mut database, &mut map).unwrap();
+    let stored = map.remove(&[2; 32]).unwrap();
+    if scrubber.delta_stored() == 0 {
+        assert_eq!(stored, target);
+        (0, stored)
+    } else {
+        (1, zstd::decode_all(stored.as_slice()).unwrap())
+    }
+}
+
+#[test]
+fn alpha_boundary_is_deterministic_with_or_without_manifest() {
+    for manifest in [false, true] {
+        assert_eq!(alpha_case(10, manifest, true, None), (1, vec![0; 10]));
+        for early in [false, true] {
+            assert_eq!(alpha_case(9, manifest, early, Some(0.01)), (1, vec![0; 9]));
+            assert_eq!(alpha_case(10, manifest, early, Some(0.01)).0, 0);
+        }
+    }
+}
+
+#[test]
+fn only_gdelta_applies_alpha() {
+    let base: Vec<u8> =
+        (0..8192).map(|i: u64| (i.wrapping_mul(0x517cc1b727220a95) >> 40) as u8).collect();
+    let mut target = base.clone();
+    target[4000] ^= 128;
+    let other: Box<dyn Encoder> = Box::new(XdeltaEncoder);
+    assert_eq!(
+        other.encode_with_alpha(&target, &base, None, 1, true),
+        Some(other.encode(&target, &base))
+    );
+
+    let gdelta: Box<dyn Encoder> = Box::new(GdeltaEncoder);
+    let manifest = gdelta.generate_fp_table(&base).unwrap();
+    for manifest in [None, Some(&manifest)] {
+        let delta = match manifest {
+            Some(table) => gdelta.encode_with_manifest(&target, &base, table),
+            None => gdelta.encode(&target, &base),
+        };
+        for early in [false, true] {
+            assert_eq!(
+                gdelta.encode_with_alpha(&target, &base, manifest, delta.len(), early),
+                None
+            );
+            assert_eq!(
+                gdelta.encode_with_alpha(&target, &base, manifest, delta.len() + 1, early),
+                Some(delta.clone())
+            );
+        }
+        assert_eq!(gdelta.decode(&base, &delta), target);
+    }
+}
+
+#[test]
+fn test_online_alpha_uses_root_size_and_strict_limit() {
+    use marline_palantir::palantir_online::{OnlineSBC, PalantirOnline};
+
+    for early in [false, true] {
+        for (len, expected) in [(9, 1009), (10, 1800)] {
+            let mut writer = PalantirOnline::<_, [u8; 32], _, 1>::new(
+                FixedFeatures(vec![SuperFeature::new(0, 7)]),
+                FixedDeltaEncoder { delta_len: len, manifest: false },
+                TierConfig::new([1]),
+                LifecycleManager::<1>::default_configs(),
+                SearchConfig::default(),
+            );
+            writer.set_delta_promote_threshold(Some(0.01));
+            writer.set_early_alpha(early);
+            writer.write(&[1; 1000]).unwrap();
+            writer.write(&[2; 800]).unwrap();
+            assert_eq!(writer.bytes_stored(), expected);
+        }
+    }
 }

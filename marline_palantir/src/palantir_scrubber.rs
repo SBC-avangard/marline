@@ -40,6 +40,8 @@ pub struct PalantirScrubber<
     encoder: E,
     /// False-positive threshold for delta encoding ratio.
     fp_threshold: f64,
+    delta_promote_threshold: Option<f64>,
+    early_alpha: bool,
     /// Total chunks processed.
     chunks_processed: u64,
     /// Count of chunks stored as deltas.
@@ -80,6 +82,8 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E, const N: us
             metadata_manager: MetadataManager::new(tier_config, lifecycle_configs, &search_config),
             encoder,
             fp_threshold: 0.9,
+            delta_promote_threshold: None,
+            early_alpha: true,
             chunks_processed: 0,
             delta_stored: 0,
             delta_bases: HashMap::new(),
@@ -89,6 +93,19 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E, const N: us
 
     pub fn delta_stored(&self) -> u64 {
         self.delta_stored
+    }
+
+    /// Enables promotion when raw Gdelta reaches this fraction of the base size.
+    ///
+    /// The threshold is evaluated before Zstd. Other codecs keep their usual behavior.
+    /// Pass `None` or a nonpositive or nonfinite value to disable alpha.
+    pub fn set_delta_promote_threshold(&mut self, threshold: Option<f64>) {
+        self.delta_promote_threshold = threshold.filter(|alpha| alpha.is_finite() && *alpha > 0.0);
+    }
+
+    /// Selects whether the raw Gdelta threshold can stop encoding early.
+    pub fn set_early_alpha(&mut self, enabled: bool) {
+        self.early_alpha = enabled;
     }
 
     pub fn fp_table_size(&self) -> usize {
@@ -137,55 +154,50 @@ where
                         None => {
                             match self.metadata_manager.lookup_super_features(&super_features) {
                                 Some((base_hash, _)) => {
-                                    match get_manifest(
+                                    let (base_chunk, manifest) = get_manifest(
                                         &self.manifest_base,
                                         &self.delta_bases,
                                         base_hash.hash(),
-                                    ) {
-                                        (base_chunk, None) => {
-                                            let delta = self.encoder.encode(chunk_data, base_chunk);
-                                            let delta_compressed =
-                                                zstd::encode_all(delta.as_slice(), 0)?;
-                                            let simple_compressed =
-                                                zstd::encode_all(chunk_data.as_slice(), 0)?;
-                                            let ratio = delta_compressed.len() as f64
-                                                / simple_compressed.len() as f64;
-                                            if ratio < self.fp_threshold {
-                                                let _ = target_map.insert(*hash, delta_compressed);
-                                                self.delta_bases.insert(*hash, *base_hash.hash());
-                                                self.delta_stored += 1;
-                                            } else {
-                                                let _ =
-                                                    target_map.insert(*hash, chunk_data.clone());
-                                            }
-                                        }
-                                        (base_chunk, Some(manifest)) => {
-                                            let delta = if manifest.is_empty() {
-                                                self.encoder.encode(chunk_data, base_chunk)
-                                            } else {
-                                                self.encoder.encode_with_manifest(
-                                                    chunk_data, base_chunk, manifest,
-                                                )
-                                            };
-                                            let delta_compressed =
-                                                zstd::encode_all(delta.as_slice(), 0)?;
-                                            let simple_compressed =
-                                                zstd::encode_all(chunk_data.as_slice(), 0)?;
-                                            let ratio = delta_compressed.len() as f64
-                                                / simple_compressed.len() as f64;
-                                            if ratio < self.fp_threshold {
-                                                let _ =
-                                                    &mut target_map.insert(*hash, delta_compressed);
-                                                self.delta_bases.insert(*hash, *base_hash.hash());
-                                                self.delta_stored += 1;
-                                            } else {
-                                                target_map.insert(*hash, chunk_data.clone());
-                                                let _ = &mut self.manifest_base.insert(
-                                                    *hash,
-                                                    Entry::from(chunk_data.clone()),
-                                                )?;
-                                            }
-                                        }
+                                    );
+                                    let manifest =
+                                        manifest.as_ref().filter(|table| !table.is_empty());
+                                    let delta = if let Some(alpha) = self.delta_promote_threshold {
+                                        let limit =
+                                            (alpha * base_chunk.len() as f64).ceil() as usize;
+                                        self.encoder.encode_with_alpha(
+                                            chunk_data,
+                                            base_chunk,
+                                            manifest,
+                                            limit,
+                                            self.early_alpha,
+                                        )
+                                    } else {
+                                        Some(match manifest {
+                                            Some(table) => self.encoder.encode_with_manifest(
+                                                chunk_data, base_chunk, table,
+                                            ),
+                                            None => self.encoder.encode(chunk_data, base_chunk),
+                                        })
+                                    };
+
+                                    let stored_delta = if let Some(delta) = delta {
+                                        let compressed = zstd::encode_all(delta.as_slice(), 0)?;
+                                        let compressed_chunk =
+                                            zstd::encode_all(chunk_data.as_slice(), 0)?;
+                                        let ratio =
+                                            compressed.len() as f64 / compressed_chunk.len() as f64;
+                                        (ratio < self.fp_threshold).then_some(compressed)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(delta) = stored_delta {
+                                        target_map.insert(*hash, delta);
+                                        self.delta_bases.insert(*hash, *base_hash.hash());
+                                        self.delta_stored += 1;
+                                    } else {
+                                        target_map.insert(*hash, chunk_data.clone());
+                                        self.manifest_base
+                                            .insert(*hash, Entry::from(chunk_data.clone()))?;
                                     }
                                     processed_data += chunk_data.len();
                                 }
@@ -257,19 +269,4 @@ pub(crate) fn get_manifest<'a>(
     let base_chunk = target_map.get_2(&cur).unwrap().get_data();
     let manifest = target_map.get_2(&cur).unwrap().get_manifest();
     (base_chunk, manifest)
-}
-
-pub(crate) fn get_entry<'a>(
-    target_map: &'a mut MockRocksDBMap,
-    delta_bases: &HashMap<[u8; 32], [u8; 32]>,
-    hash: &[u8; 32],
-) -> &'a mut Entry {
-    let mut chain = Vec::new();
-    let mut cur = *hash;
-    while let Some(&base) = delta_bases.get(&cur) {
-        chain.push(cur);
-        cur = base;
-    }
-
-    target_map.get_2_mut(&cur).unwrap()
 }

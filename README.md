@@ -24,6 +24,15 @@ Marline is a high-performance Rust library implementing **Similarity-Based Chunk
 - 🧩 **Modular Design**: Pluggable components for custom implementations
 - 📈 **Deduplication Metrics**: Built-in CDC and SBC deduplication ratio tracking
 
+### Online Palantir
+
+`PalantirOnline::write` stores a raw delta against a full root chunk only when it is smaller
+than the incoming chunk. With Gdelta, call `set_delta_promote_threshold(Some(0.22))` to
+store the full chunk when the raw delta reaches 22% of the root size. The threshold is
+disabled by default. Use `set_early_alpha(false)` to compute the entire delta before checking it.
+When `SearchConfig::fp_metric_threshold` is set, a completed match updates the selected
+tier's false-positive counter. Rejection by the size threshold leaves that counter unchanged.
+
 ## 📦 Installation
 
 Add the following to your `Cargo.toml`:
