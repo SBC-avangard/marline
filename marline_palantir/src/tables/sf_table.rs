@@ -1,6 +1,8 @@
 use crate::types::{BlockID, SuperFeature};
 use chunkfs::ChunkHash;
-use marline_index::heuristic_index::{HeuristicInvertedSketchIndex, SearchConfig};
+use marline_index::heuristic_index::{
+    HeuristicIndexApi, HeuristicInvertedSketchIndex, SearchConfig,
+};
 use marline_index::index::metrics::{Metric, MetricStorage, MetricsMap};
 use marline_index::index::store::{CandidateVerification, IndexStorage, InvertedStorage, Store};
 use marline_index::index::IndexError;
@@ -177,6 +179,14 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
             features.iter().map(SuperFeature::value).collect::<Vec<_>>().try_into().ok()?;
         let query = U32Sketch::new(vals);
         self.index.get(&query).unwrap_or(None)
+    }
+
+    pub(crate) fn record_match(&self, candidate: &BlockID<H>, accepted: bool) {
+        if accepted {
+            self.index.record_verified(candidate);
+        } else {
+            self.index.record_false_positive(candidate);
+        }
     }
 
     pub fn get_key_metric(&self, block_id: &BlockID<H>) -> Option<Metric> {

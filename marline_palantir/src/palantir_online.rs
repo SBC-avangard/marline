@@ -2,11 +2,9 @@ use crate::encoder::Encoder;
 use crate::error::PalantirError;
 use crate::lifecycle_manager::LifecycleTierConfig;
 use crate::metadata_manager::MetadataManager;
-use crate::mock_rocksdb::{Entry, MockRocksDBMap};
-use crate::palantir_scrubber::get_entry;
 use crate::sf_generator::SuperFeatureGenerator;
 use crate::types::{BlockID, TierConfig};
-use chunkfs::{ChunkHash, Database};
+use chunkfs::ChunkHash;
 use marline_cdc::{collect_raw_features, FastCDC};
 use marline_index::heuristic_index::SearchConfig;
 use marline_utils::{KB, MB};
@@ -42,8 +40,9 @@ pub struct PalantirOnline<
     metadata_manager: MetadataManager<H, N>,
     /// Delta encoder.
     encoder: E,
-    /// False-positive threshold for delta encoding ratio.
-    fp_threshold: f64,
+    delta_promote_threshold: Option<f64>,
+    early_alpha: bool,
+    track_fp: bool,
     /// Compute super-features with a second scan over each chunk (baseline
     /// two-pass mode) instead of reusing raw features collected during chunking.
     naive: bool,
@@ -51,13 +50,11 @@ pub struct PalantirOnline<
     chunks_processed: u64,
     /// Count of chunks stored as deltas.
     delta_stored: u64,
-    /// Tracks chunk hash → base hash for stored deltas (chain rebuild).
+    /// Every stored delta points directly to its full root chunk.
     delta_bases: HashMap<H, H>,
-    manifest_base: MockRocksDBMap,
     target_map: HashMap<H, Vec<u8>>,
 }
 
-#[allow(unused_variables)]
 impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> OnlineSBC<S, [u8; 32], E, N>
     for PalantirOnline<S, [u8; 32], E, N>
 {
@@ -65,101 +62,56 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> OnlineSBC<S, [u8; 32]
         let chunker = FastCDC::new(data, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE);
 
         for (chunk, sf_raw) in chunker {
-            let chunk_data = &data[chunk.offset..chunk.offset + chunk.length].to_vec();
-            let mut hasher = blake3::Hasher::new();
-            //println!("size: {}, SF{:?}", chunk_data.len(), sf_raw);
-            hasher.update(chunk_data);
-            let hash = hasher.finalize();
-            let hash = hash.as_bytes();
-            // let super_features = self.sf_gen.generate(&Chunk::new(chunk_data.clone()));
+            let chunk_data = &data[chunk.offset..chunk.offset + chunk.length];
+            let hash = *blake3::hash(chunk_data).as_bytes();
+            self.chunks_processed += 1;
+            if self.metadata_manager.lookup_fingerprint(&hash).is_some() {
+                continue;
+            }
 
-            match self.metadata_manager.lookup_fingerprint(hash) {
-                Some(_) => {}
-                None => {
-                    let super_features = if self.naive {
-                        // Baseline: recompute features with a second scan
-                        // over the chunk data instead of reusing the
-                        // in-pass features.
-                        let sf = collect_raw_features(chunk_data, CHUNK_MIN_SIZE);
-                        debug_assert!(sf == sf_raw, "two-pass features must equal in-pass");
-                        self.sf_gen.generate_from_raw(&sf)
-                    } else {
-                        self.sf_gen.generate_from_raw(&sf_raw)
-                    };
-
-                    match self.metadata_manager.lookup_super_features(&super_features) {
-                        Some((base_hash, _)) => {
-                            let entry = get_entry(
-                                &mut self.manifest_base,
-                                &self.delta_bases,
-                                base_hash.hash(),
-                            );
-
-                            let data = entry.get_data().to_vec();
-
-                            match entry.get_manifest() {
-                                Some(manifest) => {
-                                    let delta = self.encoder.encode_with_manifest(
-                                        chunk_data,
-                                        entry.get_data(),
-                                        manifest,
-                                    );
-                                    let delta_compressed =
-                                        zstd::encode_all(delta.as_slice(), 0).unwrap();
-                                    let simple_compressed =
-                                        zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                                    let ratio = delta_compressed.len() as f64
-                                        / simple_compressed.len() as f64;
-                                    if ratio < self.fp_threshold {
-                                        let _ = self.target_map.insert(*hash, delta_compressed);
-                                        self.delta_bases.insert(*hash, *base_hash.hash());
-                                        self.delta_stored += 1;
-                                    } else {
-                                        self.target_map.insert(*hash, chunk_data.clone());
-                                        let _ = &mut self
-                                            .manifest_base
-                                            .insert(*hash, Entry::from(chunk_data.clone()));
-                                    }
-                                }
-                                None => {
-                                    /*
-                                    let fp_table = self.encoder.generate_fp_table(&data);
-                                    let _ = self.manifest_base.insert(*hash, Entry::new(fp_table.clone(), chunk_data.clone()));
-
-                                    let delta = self
-                                        .encoder
-                                        .encode_with_manifest(chunk_data, &data, &fp_table.unwrap());
-                                        */
-
-                                    //let delta = self.encoder.encode(chunk_data, &data);
-
-                                    //let delta_compressed =
-                                    //   zstd::encode_all(delta.as_slice(), 0).unwrap();
-
-                                    // let delta_compressed = zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                                    let delta_compressed = data;
-
-                                    let _ = self.target_map.insert(*hash, delta_compressed);
-                                    self.delta_bases.insert(*hash, *base_hash.hash());
-                                    self.delta_stored += 1;
-                                }
-                            }
-                        }
-                        None => {
-                            // let fp_table = E::generate_fp_table(&chunk.as_bytes());
-                            let fp_table = None;
-                            // let chunk_data = zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                            self.target_map.insert(*hash, chunk_data.clone());
-                            let _ = &self
-                                .manifest_base
-                                .insert(*hash, Entry::new(fp_table, chunk_data.clone()));
-                        }
+            let raw = if self.naive {
+                let sf = collect_raw_features(chunk_data, CHUNK_MIN_SIZE);
+                debug_assert_eq!(sf, sf_raw, "two-pass features must equal in-pass");
+                sf
+            } else {
+                sf_raw
+            };
+            let features = self.sf_gen.generate_from_raw(&raw);
+            let mut stored = None;
+            if let Some((candidate, tier)) = self.metadata_manager.lookup_super_features(&features)
+            {
+                let root = *self.delta_bases.get(candidate.hash()).unwrap_or(candidate.hash());
+                let base = self.target_map.get(&root).ok_or_else(|| {
+                    PalantirError::MetadataError("missing online root chunk".into())
+                })?;
+                let delta = match self.delta_promote_threshold {
+                    Some(alpha) => {
+                        let limit = (alpha * base.len() as f64).ceil() as usize;
+                        self.encoder.encode_with_alpha(
+                            chunk_data,
+                            base,
+                            None,
+                            limit,
+                            self.early_alpha,
+                        )
                     }
-
-                    self.metadata_manager.add_block(*hash, &super_features, BlockID::new(*hash));
+                    None => Some(self.encoder.encode(chunk_data, base)),
+                };
+                // Alpha rejection is a storage policy decision, not a failed match.
+                if let Some(delta) = delta {
+                    let accepted = delta.len() < chunk_data.len();
+                    if self.track_fp {
+                        self.metadata_manager.record_match(tier, &candidate, accepted);
+                    }
+                    if accepted {
+                        self.delta_bases.insert(hash, root);
+                        self.delta_stored += 1;
+                        stored = Some(delta);
+                    }
                 }
             }
-            self.chunks_processed += 1;
+            self.target_map.insert(hash, stored.unwrap_or_else(|| chunk_data.to_vec()));
+            self.metadata_manager.add_block(hash, &features, BlockID::new(hash));
         }
         Ok(())
     }
@@ -175,7 +127,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> OnlineSBC<S, [u8; 32]
 impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, const N: usize>
     PalantirOnline<S, H, E, N>
 {
-    /// Creates a new `PalantirScrubber`.
+    /// Creates a new `PalantirOnline`.
     ///
     /// # Arguments
     /// * `sf_gen` — The super-feature generator.
@@ -187,7 +139,7 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
     ///
     /// | Field | Value |
     /// |-------|-------|
-    /// | `fp_threshold` | `0.9` — false-positive ratio cap |
+    /// | `delta_promote_threshold` | disabled |
     /// | `chunks_processed` | `0` |
     /// | `delta_stored` | `0` | number of stored chunks by delta
     /// | `delta_bases` | empty hashmap | remember of chunk is delta of other chunk
@@ -202,14 +154,26 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
             sf_gen,
             metadata_manager: MetadataManager::new(tier_config, lifecycle_configs, &search_config),
             encoder,
-            fp_threshold: 0.9,
+            delta_promote_threshold: None,
+            early_alpha: true,
+            track_fp: search_config.fp_metric_threshold.is_some(),
             naive: false,
             chunks_processed: 0,
             delta_stored: 0,
             delta_bases: HashMap::new(),
-            manifest_base: MockRocksDBMap::new(),
             target_map: HashMap::new(),
         }
+    }
+
+    /// Reject raw Gdelta at or above this fraction of the root chunk size.
+    /// Disabled by default, or for nonpositive and nonfinite thresholds.
+    pub fn set_delta_promote_threshold(&mut self, threshold: Option<f64>) {
+        self.delta_promote_threshold = threshold.filter(|a| a.is_finite() && *a > 0.0);
+    }
+
+    /// Allow Gdelta to stop at the threshold instead of building the full delta.
+    pub fn set_early_alpha(&mut self, enabled: bool) {
+        self.early_alpha = enabled;
     }
 
     /// Switches between the optimized single-pass and baseline two-pass
@@ -220,5 +184,128 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
     /// features collected during chunking are reused (`generate_from_raw`).
     pub fn set_naive(&mut self, naive: bool) {
         self.naive = naive;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::GdeltaEncoder;
+    use crate::lifecycle_manager::LifecycleManager;
+    use crate::types::{Chunk, SuperFeature};
+
+    struct Fixed(u32);
+
+    impl SuperFeatureGenerator for Fixed {
+        fn generate(&self, _: &Chunk) -> Vec<SuperFeature> {
+            self.generate_from_raw(&[])
+        }
+
+        fn generate_with_table(&self, chunk: &Chunk) -> (Vec<SuperFeature>, HashMap<u32, u32>) {
+            (self.generate(chunk), HashMap::new())
+        }
+
+        fn generate_from_raw(&self, _: &[u32]) -> Vec<SuperFeature> {
+            vec![SuperFeature::new(0, self.0)]
+        }
+    }
+
+    fn writer() -> PalantirOnline<Fixed, [u8; 32], GdeltaEncoder, 1> {
+        PalantirOnline::new(
+            Fixed(1),
+            GdeltaEncoder,
+            TierConfig::new([1]),
+            LifecycleManager::<1>::default_configs(),
+            SearchConfig { fp_metric_threshold: Some(1), ..SearchConfig::default() },
+        )
+    }
+
+    fn samples() -> (Vec<u8>, Vec<u8>) {
+        let base: Vec<u8> =
+            (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let mut next = base.clone();
+        next[1500] ^= 1;
+        (base, next)
+    }
+
+    #[test]
+    fn test_online_alpha_boundary_and_round_trip() {
+        let (base, next) = samples();
+        let delta = GdeltaEncoder.encode(&next, &base);
+        assert!(delta.len() < next.len());
+        let hash = *blake3::hash(&next).as_bytes();
+        let root = *blake3::hash(&base).as_bytes();
+        for early in [false, true] {
+            for limit in [None, Some(delta.len()), Some(delta.len() + 1)] {
+                let mut w = writer();
+                w.set_early_alpha(early);
+                if let Some(n) = limit {
+                    w.set_delta_promote_threshold(Some(n as f64 / base.len() as f64));
+                }
+                w.write(&base).unwrap();
+                w.write(&next).unwrap();
+                w.write(&next).unwrap();
+                assert_eq!(w.target_map.len(), 2);
+                if limit == Some(delta.len()) {
+                    assert_eq!(w.target_map[&hash], next);
+                    assert!(!w.delta_bases.contains_key(&hash));
+                    assert_eq!(w.delta_stored, 0);
+                } else {
+                    assert_eq!(w.delta_bases[&hash], root);
+                    assert_eq!(w.target_map[&hash], delta);
+                    assert_eq!(w.encoder.decode(&w.target_map[&root], &w.target_map[&hash]), next);
+                    assert_eq!(w.delta_stored, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_online_delta_candidate_resolves_to_full_root() {
+        let (base, next) = samples();
+        let mut last = next.clone();
+        last[2400] ^= 1;
+        let mut w = writer();
+        w.write(&base).unwrap();
+        w.write(&next).unwrap();
+        let root = *blake3::hash(&base).as_bytes();
+        let middle = *blake3::hash(&next).as_bytes();
+        assert_eq!(w.delta_bases[&middle], root);
+        // Force the next lookup to select the delta, not the original base.
+        w.metadata_manager.record_match(0, &BlockID::new(root), false);
+        let features = w.sf_gen.generate_from_raw(&[]);
+        assert_eq!(*w.metadata_manager.lookup_super_features(&features).unwrap().0.hash(), middle);
+        w.write(&last).unwrap();
+        let key = *blake3::hash(&last).as_bytes();
+        assert_eq!(w.delta_bases[&key], root);
+        assert_eq!(w.encoder.decode(&base, &w.target_map[&key]), last);
+    }
+
+    #[test]
+    fn test_online_fp_distinguishes_alpha_from_failed_match() {
+        let (base, _) = samples();
+        let root = *blake3::hash(&base).as_bytes();
+        let other = vec![0; base.len()];
+        assert!(GdeltaEncoder.encode(&other, &base).len() >= other.len());
+        for alpha in [None, Some(0.01)] {
+            let mut w = writer();
+            w.write(&base).unwrap();
+            w.set_delta_promote_threshold(alpha);
+            w.write(&other).unwrap();
+            assert_eq!(w.target_map[blake3::hash(&other).as_bytes()], other);
+            let features = w.sf_gen.generate_from_raw(&[]);
+            // Irrespective of tie breaking, a filtered root must never win.
+            let (candidate, tier) = w.metadata_manager.lookup_super_features(&features).unwrap();
+            if alpha.is_none() {
+                assert_ne!(candidate.hash(), &root);
+            }
+            w.metadata_manager.record_match(
+                tier,
+                &BlockID::new(*blake3::hash(&other).as_bytes()),
+                false,
+            );
+            let remaining = w.metadata_manager.lookup_super_features(&features);
+            assert_eq!(remaining.map(|(b, _)| *b.hash()), alpha.map(|_| root));
+        }
     }
 }
