@@ -297,3 +297,25 @@ fn only_gdelta_applies_alpha() {
         assert_eq!(gdelta.decode(&base, &delta), target);
     }
 }
+
+#[test]
+fn test_online_alpha_uses_root_size_and_strict_limit() {
+    use marline_palantir::palantir_online::{OnlineSBC, PalantirOnline};
+
+    for early in [false, true] {
+        for (len, expected) in [(9, 1009), (10, 1800)] {
+            let mut writer = PalantirOnline::<_, [u8; 32], _, 1>::new(
+                FixedFeatures(vec![SuperFeature::new(0, 7)]),
+                FixedDeltaEncoder { delta_len: len, manifest: false },
+                TierConfig::new([1]),
+                LifecycleManager::<1>::default_configs(),
+                SearchConfig::default(),
+            );
+            writer.set_delta_promote_threshold(Some(0.01));
+            writer.set_early_alpha(early);
+            writer.write(&[1; 1000]).unwrap();
+            writer.write(&[2; 800]).unwrap();
+            assert_eq!(writer.bytes_stored(), expected);
+        }
+    }
+}
