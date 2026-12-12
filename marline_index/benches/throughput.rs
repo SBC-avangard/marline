@@ -1,6 +1,14 @@
-use std::io::Read;
+use std::cell::LazyCell;
+use std::ffi::OsString;
+use std::hash::Hasher;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+use std::time::Duration;
 
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use fasthash::xx::Hasher64;
 use marline_index::heuristic_index::{HeuristicInvertedSketchIndex, SearchConfig};
 use marline_index::index::store::IndexStorage;
 use marline_index::index::{InvertedSketchIndex, SketchIndexApi};
@@ -9,10 +17,35 @@ use marline_index::sketch::U64Sketch;
 use marline_sketcher::odess_hasher::{IndexType, OdessHasher, SuperFeatureConfig};
 use marline_sketcher::{SBCHash, SBCHasher};
 
+#[path = "throughput_dataset.rs"]
+mod throughput_dataset;
+use throughput_dataset::dataset_paths;
+
 type BenchIndex = InvertedSketchIndex<u64, U64Sketch<6>, IndexStorage<u64, u64>>;
 type BenchHeuristicIndex = HeuristicInvertedSketchIndex<u64, U64Sketch<6>, IndexStorage<u64, u64>>;
+type BenchLinearIndex = LinearSearchIndex<u64, U64Sketch<6>>;
 
-// Gear table copied from marline_sketcher/src/lib.rs
+// Tweak these values to trade benchmark duration for sample count and workload.
+const DEFAULT_DATASETS_DIR: &str = "../datasets/archives";
+const DATASETS_DIR_ENV: &str = "MARLINE_BENCH_DATASET_DIR";
+const INSERT_ORDER_ENV: &str = "MARLINE_BENCH_INSERT_ORDER";
+const LINEAR_ENV: &str = "MARLINE_BENCH_LINEAR";
+const MAX_INDEX_ENTRIES: usize = 2_000_000;
+const ODESS_SEED: u64 = 0x4d41_524c_494e_4531;
+const QUERY_SCAN_SAMPLES: usize = 10;
+const SAMPLED_QUERY_COUNT: usize = 256;
+const INDEX_BUILD_SAMPLES: usize = 10;
+const WARM_UP: Duration = Duration::from_secs(3);
+const MEASUREMENT: Duration = Duration::from_secs(5);
+const TOP_K: usize = 10;
+const SCALE_VERSION_COUNTS: &[usize] = &[1, 2, 4, 6];
+const HEURISTIC_CONFIG: SearchConfig = SearchConfig {
+    min_jaccard: Some(0.1),
+    max_df: Some(500),
+    rare_first: false,
+    fp_metric_threshold: Some(1),
+};
+
 #[rustfmt::skip]
 const GEAR: [u64; 256] = [
     0x3b5d3c7d207e37dc, 0x784d68ba91123086, 0xcd52880f882e7298, 0xeacf8e4e19fdcca7,
@@ -111,60 +144,6 @@ fn gear_chunking(data: &[u8]) -> Vec<&[u8]> {
     source_chunks
 }
 
-fn decompress_bz2(path: &str) -> Vec<u8> {
-    let compressed = std::fs::read(path).unwrap_or_else(|e| {
-        panic!("Failed to read {}: {}", path, e);
-    });
-    let mut decoder = bzip2::read::BzDecoder::new(compressed.as_slice());
-    let mut data = Vec::new();
-    decoder.read_to_end(&mut data).unwrap_or_else(|e| {
-        panic!("Failed to decompress {}: {}", path, e);
-    });
-    data
-}
-
-fn extract_kernel_versions(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut archive = tar::Archive::new(data);
-    let mut versions: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-
-    for entry in archive.entries().expect("Failed to read tar entries") {
-        let mut entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-
-        let path = match entry.path() {
-            Ok(p) => p.to_string_lossy().to_string(),
-            Err(_) => continue,
-        };
-
-        let version = if path.starts_with("linux-3.4.5/") {
-            "linux-3.4.5"
-        } else if path.starts_with("linux-3.4.6/") {
-            "linux-3.4.6"
-        } else if path.starts_with("linux-3.4.7/") {
-            "linux-3.4.7"
-        } else {
-            continue;
-        };
-
-        if entry.header().entry_type() == tar::EntryType::Regular {
-            let mut content = Vec::new();
-            if entry.read_to_end(&mut content).is_ok() {
-                versions.entry(version.to_string()).or_default().extend(content);
-            }
-        }
-    }
-
-    let mut result: Vec<Vec<u8>> = Vec::new();
-    for v in &["linux-3.4.5", "linux-3.4.6", "linux-3.4.7"] {
-        if let Some(data) = versions.get(*v) {
-            result.push(data.clone());
-        }
-    }
-    result
-}
-
 fn hash_to_sketch(hasher: &OdessHasher, chunk: &[u8]) -> U64Sketch<6> {
     let hash = hasher.calculate_hash(chunk);
     let features = hash.as_slice();
@@ -174,118 +153,341 @@ fn hash_to_sketch(hasher: &OdessHasher, chunk: &[u8]) -> U64Sketch<6> {
     U64Sketch::new(arr)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Query {
+    sketch: U64Sketch<6>,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertOrder {
+    RoundRobin,
+    Sequential,
+}
+
+impl FromStr for InsertOrder {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "round-robin" => Ok(Self::RoundRobin),
+            "sequential" => Ok(Self::Sequential),
+            _ => Err("expected round-robin or sequential"),
+        }
+    }
+}
+
+fn ordered_index_entries(
+    versions: &[&[Query]],
+    max_entries: usize,
+    order: InsertOrder,
+) -> Vec<Query> {
+    let max_chunks = versions.iter().map(|entries| entries.len()).max().unwrap_or(0);
+    let selected = (0..max_chunks)
+        .flat_map(|chunk_index| {
+            versions.iter().enumerate().filter_map(move |(version_index, entries)| {
+                entries.get(chunk_index).map(|entry| (version_index, entry))
+            })
+        })
+        .take(max_entries);
+
+    match order {
+        InsertOrder::RoundRobin => selected.map(|(_, entry)| *entry).collect(),
+        InsertOrder::Sequential => {
+            let mut selected_counts = vec![0; versions.len()];
+            for (version_index, _) in selected {
+                selected_counts[version_index] += 1;
+            }
+            versions
+                .iter()
+                .zip(selected_counts)
+                .flat_map(|(entries, count)| entries[..count].iter().copied())
+                .collect()
+        }
+    }
+}
+
+fn read_archive(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut archive = tar::Archive::new(reader);
+    let mut data = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file() {
+            entry.read_to_end(&mut data)?;
+        }
+    }
+
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    if data.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "archive contains no file data"));
+    }
+    Ok(data)
+}
+
+fn workload_fingerprint(version: &str, entries: &[Query]) -> u64 {
+    let mut hasher = Hasher64::default();
+    hasher.write(&(version.len() as u64).to_le_bytes());
+    hasher.write(version.as_bytes());
+    for entry in entries {
+        hasher.write(&entry.bytes.to_le_bytes());
+        for feature in entry.sketch.as_array() {
+            hasher.write(&feature.to_le_bytes());
+        }
+    }
+    hasher.finish()
+}
+
+#[derive(Debug)]
+struct KernelVersion {
+    name: String,
+    entries: Vec<Query>,
+}
+
+fn load_version(path: &Path, hasher: &OdessHasher) -> KernelVersion {
+    let name = path.file_name().unwrap().to_string_lossy().trim_end_matches(".tar.xz").to_owned();
+    eprintln!("Loading {}", path.display());
+
+    let mut child = Command::new("xz")
+        .arg("-dc")
+        .arg("--")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("Failed to start xz for {}: {error}", path.display()));
+    let stdout = child.stdout.take().expect("xz stdout was not piped");
+    let version_data = read_archive(stdout);
+    let status = child.wait().expect("Failed to wait for xz");
+    let version_data = version_data
+        .unwrap_or_else(|error| panic!("Cannot read archive {}: {error}", path.display()));
+    assert!(status.success(), "xz failed while reading {}: {status}", path.display());
+
+    let entries: Vec<_> = gear_chunking(&version_data)
+        .into_iter()
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| Query { sketch: hash_to_sketch(hasher, chunk), bytes: chunk.len() as u64 })
+        .collect();
+
+    eprintln!(
+        "  {}: {} chunks, {:.1} MiB",
+        name,
+        entries.len(),
+        version_data.len() as f64 / 2f64.powi(20)
+    );
+
+    KernelVersion { name, entries }
+}
+
+fn load_dataset(hasher: &OdessHasher) -> Vec<KernelVersion> {
+    let dataset_dir = std::env::var_os(DATASETS_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_DATASETS_DIR));
+    let limit = std::env::var_os("MARLINE_BENCH_DATASET_LIMIT").map(|limit| {
+        let limit = limit.to_str().expect("MARLINE_BENCH_DATASET_LIMIT must be an integer");
+        let limit: usize = limit.parse().expect("MARLINE_BENCH_DATASET_LIMIT must be an integer");
+        assert!(limit >= 2, "MARLINE_BENCH_DATASET_LIMIT must include index and query versions");
+        limit
+    });
+    let paths = dataset_paths(&dataset_dir, limit).unwrap_or_else(|error| {
+        panic!("Cannot prepare dataset in {}: {error}", dataset_dir.display())
+    });
+    eprintln!("Dataset versions: {}", paths.len());
+    paths.iter().map(|path| load_version(path, hasher)).collect()
+}
+
+fn insert_all<I: SketchIndexApi<u64, U64Sketch<6>>>(index: &I, sketches: &[Query]) {
+    for (key, query) in sketches.iter().enumerate() {
+        index.put(&(key as u64), query.sketch).unwrap();
+    }
+}
+
+fn bench_index_build<I, MakeIndex>(
+    c: &mut Criterion,
+    name: &str,
+    workload_id: &str,
+    sketches: &[Query],
+    make_index: MakeIndex,
+) where
+    I: SketchIndexApi<u64, U64Sketch<6>>,
+    MakeIndex: Fn() -> I,
+{
+    let indexed_bytes: u64 = sketches.iter().map(|query| query.bytes).sum();
+    let mut group = c.benchmark_group(name);
+    group.sample_size(INDEX_BUILD_SAMPLES);
+    group.throughput(Throughput::Bytes(indexed_bytes));
+    group.bench_function(BenchmarkId::new("all_entries", workload_id), |b| {
+        b.iter_batched_ref(
+            &make_index,
+            |index| {
+                insert_all(index, sketches);
+                std::hint::black_box(&*index);
+            },
+            criterion::BatchSize::LargeInput,
+        )
+    });
+    group.finish();
+}
+
+fn bench_query_pass<I: SketchIndexApi<u64, U64Sketch<6>>>(
+    c: &mut Criterion,
+    name: &str,
+    id: BenchmarkId,
+    sketches: &[Query],
+    queries: &[Query],
+    make_index: impl FnOnce() -> I,
+) {
+    let index = LazyCell::new(|| {
+        let index = make_index();
+        insert_all(&index, sketches);
+        index
+    });
+    let total_query_bytes: u64 = queries.iter().map(|query| query.bytes).sum();
+    let mut group = c.benchmark_group(name);
+    group.sample_size(QUERY_SCAN_SAMPLES);
+    group.throughput(Throughput::Bytes(total_query_bytes));
+    group.bench_function(id, |b| {
+        let index = LazyCell::force(&index);
+        b.iter(|| {
+            for query in queries {
+                std::hint::black_box(index.top_k(&query.sketch, TOP_K).unwrap());
+            }
+        })
+    });
+    group.finish();
+}
+
+fn sample_queries(queries: &[Query]) -> Vec<Query> {
+    let count = queries.len().min(SAMPLED_QUERY_COUNT);
+    (0..count)
+        .map(|i| {
+            let position = (i as u128 * queries.len() as u128 / count as u128) as usize;
+            queries[position]
+        })
+        .collect()
+}
+
 fn configure() -> Criterion {
-    Criterion::default()
-        .sample_size(10)
-        .warm_up_time(std::time::Duration::from_secs(1))
-        .measurement_time(std::time::Duration::from_secs(3))
+    Criterion::default().warm_up_time(WARM_UP).measurement_time(MEASUREMENT)
 }
 
 fn bench_throughput(c: &mut Criterion) {
-    let bz2_path = format!("{}/../kernels.tar.bz2", env!("CARGO_MANIFEST_DIR"));
-    let data = decompress_bz2(&bz2_path);
-    eprintln!("Decompressed: {} bytes ({:.1} MB)", data.len(), data.len() as f64 / 1e6);
+    let order = std::env::var_os(INSERT_ORDER_ENV).unwrap_or_else(|| OsString::from("round-robin"));
+    let order_name = order.to_string_lossy();
+    let insert_order: InsertOrder = order_name
+        .parse()
+        .unwrap_or_else(|error| panic!("Invalid {INSERT_ORDER_ENV} value {order_name:?}: {error}"));
+    eprintln!("Index insertion order: {order_name}");
 
-    let versions = extract_kernel_versions(&data);
-    eprintln!("Extracted {} kernel versions", versions.len());
-    for (i, v) in versions.iter().enumerate() {
-        eprintln!("  Version {}: {} bytes ({:.1} MB)", i + 1, v.len(), v.len() as f64 / 1e6);
+    let hasher = OdessHasher::new_with_seed(
+        7,
+        IndexType::SuperFeatured(SuperFeatureConfig::new(2, 6)),
+        ODESS_SEED,
+    );
+    let versions = load_dataset(&hasher);
+    let (query_version, index_versions) = versions.split_last().expect("query version missing");
+    let full_queries = &query_version.entries;
+    let query_fingerprint = workload_fingerprint(&query_version.name, full_queries);
+    let entries_by_version: Vec<_> =
+        index_versions.iter().map(|version| version.entries.as_slice()).collect();
+    let include_linear = std::env::var_os(LINEAR_ENV).as_deref() == Some("1".as_ref());
+    let make_inverted = || BenchIndex::new(IndexStorage::new());
+    let make_heuristic = || BenchHeuristicIndex::with_config(IndexStorage::new(), HEURISTIC_CONFIG);
+
+    if include_linear {
+        let index_version_count = index_versions.len();
+        let sketches = ordered_index_entries(&entries_by_version, MAX_INDEX_ENTRIES, insert_order);
+        let label = format!("{index_version_count}versions_{}entries", sketches.len());
+        let index_fingerprint = workload_fingerprint("", &sketches);
+        let queries = sample_queries(full_queries);
+        let query_fingerprint = workload_fingerprint(&query_version.name, &queries);
+        let workload_id = format!("{index_fingerprint:016x}-{query_fingerprint:016x}");
+        let query_label = format!("{}queries", queries.len());
+        let id = || BenchmarkId::new(&query_label, &workload_id);
+
+        bench_query_pass(
+            c,
+            &format!("sampled_query_scan/linear/{label}"),
+            id(),
+            &sketches,
+            &queries,
+            BenchLinearIndex::new,
+        );
+        bench_query_pass(
+            c,
+            &format!("sampled_query_scan/inverted/{label}"),
+            id(),
+            &sketches,
+            &queries,
+            make_inverted,
+        );
+        bench_query_pass(
+            c,
+            &format!("sampled_query_scan/heuristic/{label}"),
+            id(),
+            &sketches,
+            &queries,
+            make_heuristic,
+        );
     }
 
-    let hasher = OdessHasher::new(7, IndexType::SuperFeatured(SuperFeatureConfig::new(2, 6)));
+    let mut scale_version_counts = SCALE_VERSION_COUNTS.to_vec();
+    scale_version_counts.push(index_versions.len());
+    scale_version_counts.sort_unstable();
+    scale_version_counts.dedup();
+    for index_version_count in scale_version_counts {
+        if index_version_count == 0 || index_version_count > index_versions.len() {
+            continue;
+        }
+        let sketches = ordered_index_entries(
+            &entries_by_version[..index_version_count],
+            MAX_INDEX_ENTRIES,
+            insert_order,
+        );
+        let label = format!("{}versions_{}entries", index_version_count, sketches.len());
+        let index_fingerprint = workload_fingerprint("", &sketches);
+        let build_id = format!("{index_fingerprint:016x}");
+        let lookup_id = format!("{index_fingerprint:016x}-{query_fingerprint:016x}");
+        eprintln!(
+            "Scale case {label}: index [{}], queries {}",
+            index_versions[..index_version_count]
+                .iter()
+                .map(|version| version.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            query_version.name,
+        );
 
-    let chunks_v1: Vec<(&[u8], U64Sketch<6>)> =
-        gear_chunking(&versions[0]).into_iter().map(|c| (c, hash_to_sketch(&hasher, c))).collect();
-    eprintln!("V1: {} chunks", chunks_v1.len());
+        bench_index_build(
+            c,
+            &format!("index_build_scale/inverted/{label}"),
+            &build_id,
+            &sketches,
+            make_inverted,
+        );
+        bench_query_pass(
+            c,
+            &format!("full_query_scan_scale/inverted/{label}"),
+            BenchmarkId::new("full_query_version", &lookup_id),
+            &sketches,
+            full_queries,
+            make_inverted,
+        );
 
-    let chunks_v2: Vec<(&[u8], U64Sketch<6>)> =
-        gear_chunking(&versions[1]).into_iter().map(|c| (c, hash_to_sketch(&hasher, c))).collect();
-    eprintln!("V2: {} chunks", chunks_v2.len());
-
-    let chunks_v3: Vec<(&[u8], U64Sketch<6>)> =
-        gear_chunking(&versions[2]).into_iter().map(|c| (c, hash_to_sketch(&hasher, c))).collect();
-    eprintln!("V3: {} chunks", chunks_v3.len());
-
-    // Phase 1: put v1 into index with unique keys
-    let index = BenchIndex::new(IndexStorage::new());
-    for (i, (_, sketch)) in chunks_v1.iter().enumerate() {
-        index.put(&(i as u64), *sketch).unwrap();
+        bench_index_build(
+            c,
+            &format!("index_build_scale/heuristic/{label}"),
+            &build_id,
+            &sketches,
+            make_heuristic,
+        );
+        bench_query_pass(
+            c,
+            &format!("full_query_scan_scale/heuristic/{label}"),
+            BenchmarkId::new("full_query_version", &lookup_id),
+            &sketches,
+            full_queries,
+            make_heuristic,
+        );
     }
-
-    // Phase 2: put v2 into index with following keys
-    let offset = chunks_v1.len();
-    for (i, (_, sketch)) in chunks_v2.iter().enumerate() {
-        index.put(&((offset + i) as u64), *sketch).unwrap();
-    }
-
-    let total_query_bytes: u64 = chunks_v3.iter().map(|(c, _)| c.len() as u64).sum();
-    eprintln!("V3 query data: {:.1} MB", total_query_bytes as f64 / 1e6);
-
-    // === Inverted index benchmark ===
-    let mut group = c.benchmark_group("inverted_throughput");
-    group.sample_size(10);
-    group.throughput(Throughput::Bytes(total_query_bytes));
-    group.bench_function("kernels_6sf", |b| {
-        b.iter(|| {
-            for (_, sketch) in &chunks_v3 {
-                let r = std::hint::black_box(index.top_k(sketch, 10).unwrap());
-                std::hint::black_box(r);
-            }
-        })
-    });
-    group.finish();
-
-    // === Linear search benchmark ===
-    let linear_index = LinearSearchIndex::new();
-    for (i, (_, sketch)) in chunks_v1.iter().enumerate() {
-        linear_index.put(&(i as u64), *sketch).unwrap();
-    }
-    let offset = chunks_v1.len();
-    for (i, (_, sketch)) in chunks_v2.iter().enumerate() {
-        linear_index.put(&((offset + i) as u64), *sketch).unwrap();
-    }
-
-    let mut group = c.benchmark_group("linear_throughput");
-    group.sample_size(10);
-    group.throughput(Throughput::Bytes(total_query_bytes));
-    group.bench_function("kernels_6sf", |b| {
-        b.iter(|| {
-            for (_, sketch) in &chunks_v3 {
-                let r = std::hint::black_box(linear_index.top_k(sketch, 10).unwrap());
-                std::hint::black_box(r);
-            }
-        })
-    });
-    group.finish();
-
-    // === Heuristic index benchmark ===
-    let heuristic_config = SearchConfig {
-        min_jaccard: Some(0.3),
-        max_df: Some(500),
-        rare_first: true,
-        fp_metric_threshold: None,
-    };
-    let heuristic_index = BenchHeuristicIndex::with_config(IndexStorage::new(), heuristic_config);
-    for (i, (_, sketch)) in chunks_v1.iter().enumerate() {
-        heuristic_index.put(&(i as u64), *sketch).unwrap();
-    }
-    let offset = chunks_v1.len();
-    for (i, (_, sketch)) in chunks_v2.iter().enumerate() {
-        heuristic_index.put(&((offset + i) as u64), *sketch).unwrap();
-    }
-
-    let mut group = c.benchmark_group("heuristic_throughput");
-    group.sample_size(10);
-    group.throughput(Throughput::Bytes(total_query_bytes));
-    group.bench_function("kernels_6sf", |b| {
-        b.iter(|| {
-            for (_, sketch) in &chunks_v3 {
-                let r = std::hint::black_box(heuristic_index.top_k(sketch, 10).unwrap());
-                std::hint::black_box(r);
-            }
-        })
-    });
-    group.finish();
 }
 
 criterion_group! {
@@ -293,4 +495,109 @@ criterion_group! {
     config = configure();
     targets = bench_throughput
 }
+
 criterion_main!(benches);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_filtered_query_pass_does_not_build_index() {
+        let mut criterion = criterion::Criterion::default().with_filter("^selected/");
+
+        super::bench_query_pass(
+            &mut criterion,
+            "filtered",
+            criterion::BenchmarkId::new("full_query_version", "test_workload"),
+            &[],
+            &[],
+            || -> super::BenchIndex { panic!("filtered query pass should not build an index") },
+        );
+    }
+
+    #[test]
+    fn test_sample_queries_are_evenly_spaced_and_capped() {
+        let queries: Vec<_> = (0..1024)
+            .map(|i| super::Query { sketch: super::U64Sketch::new([i; 6]), bytes: i + 1 })
+            .collect();
+        let sampled = super::sample_queries(&queries);
+
+        assert_eq!(sampled.len(), 256);
+        assert!(sampled.iter().zip(queries.iter().step_by(4)).all(|(a, b)| a.bytes == b.bytes));
+        let small = &queries[..3];
+        let sampled = super::sample_queries(small);
+        assert_eq!(sampled.iter().map(|query| query.bytes).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(super::sample_queries(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_insert_order_parses_supported_values() {
+        use super::InsertOrder;
+
+        assert_eq!("round-robin".parse(), Ok(InsertOrder::RoundRobin));
+        assert_eq!("sequential".parse(), Ok(InsertOrder::Sequential));
+        assert!("other".parse::<InsertOrder>().is_err());
+    }
+
+    #[test]
+    fn test_insert_orders_use_same_selection_under_cap() {
+        use super::{ordered_index_entries, InsertOrder, Query, U64Sketch};
+
+        let query = |bytes| Query { sketch: U64Sketch::new([bytes; 6]), bytes };
+        let older = [query(1), query(2), query(3)];
+        let newer = [query(4), query(5)];
+        let versions = [older.as_slice(), newer.as_slice()];
+        let chunk_sizes = |order, limit| {
+            ordered_index_entries(&versions, limit, order)
+                .into_iter()
+                .map(|entry| entry.bytes)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(chunk_sizes(InsertOrder::RoundRobin, 4), [1, 4, 2, 5]);
+        assert_eq!(chunk_sizes(InsertOrder::Sequential, 4), [1, 2, 4, 5]);
+        assert_eq!(chunk_sizes(InsertOrder::RoundRobin, 5), [1, 4, 2, 5, 3]);
+        assert_eq!(chunk_sizes(InsertOrder::Sequential, 5), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_read_archive_drains_tar_padding() {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        archive.append_data(&mut header, "file", &b"abc"[..]).unwrap();
+        let mut bytes = archive.into_inner().unwrap();
+        bytes.resize(bytes.len() + 2 * 1024 * 1024, 0);
+
+        let mut input = std::io::Cursor::new(bytes);
+        assert_eq!(super::read_archive(&mut input).unwrap(), b"abc");
+        assert_eq!(input.position(), input.get_ref().len() as u64);
+    }
+
+    #[test]
+    fn test_read_archive_rejects_empty_data() {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o644);
+        archive.append_data(&mut header, "empty-file", &b""[..]).unwrap();
+        let bytes = archive.into_inner().unwrap();
+        let error = super::read_archive(bytes.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_workload_fingerprint_identifies_ordered_queries() {
+        let one = super::Query { sketch: super::U64Sketch::new([1; 6]), bytes: 42 };
+        let two = super::Query { sketch: super::U64Sketch::new([2; 6]), bytes: 42 };
+        let longer = super::Query { bytes: 43, ..one };
+        let fingerprint = super::workload_fingerprint;
+        let original = fingerprint("linux-6.5", &[one, two]);
+
+        assert_eq!(original, fingerprint("linux-6.5", &[one, two]));
+        assert_ne!(original, fingerprint("linux-6.6", &[one, two]));
+        assert_ne!(original, fingerprint("linux-6.5", &[two, one]));
+        assert_ne!(original, fingerprint("linux-6.5", &[two, two]));
+        assert_ne!(original, fingerprint("linux-6.5", &[longer, two]));
+    }
+}
