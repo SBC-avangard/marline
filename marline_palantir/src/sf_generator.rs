@@ -46,6 +46,19 @@ pub struct PalantirHasher {
 }
 
 impl PalantirHasher {
+    #[cfg(feature = "rocksdb")]
+    pub(crate) fn persistent(mut seed: u64) -> Self {
+        let linear_coefficients = (0..12)
+            .map(|_| {
+                seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+                let value = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                let value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+                value ^ (value >> 31)
+            })
+            .collect();
+        Self { sampling_rate: 7, linear_coefficients, tier_list: vec![4, 3, 2], features_num: 12 }
+    }
+
     /// Creates a new `PalantirHasher`.
     ///
     /// The number of raw features is the least common multiple of all tier

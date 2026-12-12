@@ -15,6 +15,7 @@ pub use ddelta_encoder::EdeltaOptimizations;
 pub use gdelta_encoder::GdeltaEncoder;
 pub use gdelta_encoder::{
     gdelta_diff, gdelta_diff_below_limit, gdelta_diff_new, gdelta_diff_new_below_limit,
+    gdelta_diff_with_scratch,
 };
 
 pub(crate) use levenshtein_encoder::Action;

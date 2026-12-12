@@ -67,6 +67,10 @@ pub mod metadata_manager;
 pub mod mock_rocksdb;
 pub mod palantir_online;
 pub mod palantir_scrubber;
+#[cfg(feature = "rocksdb")]
+pub mod rocks_catalog;
+#[cfg(feature = "rocksdb")]
+mod rocks_index;
 pub mod sf_generator;
 mod tables;
 pub mod types;

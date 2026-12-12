@@ -4,6 +4,7 @@ use crate::index::metrics::{Metric, MetricStorage, MetricsMap};
 use crate::index::store::Store;
 use crate::index::{IndexError, SketchIndexApi};
 use crate::sketch::{SimilarityScore, Sketch};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -78,6 +79,8 @@ where
         query: &S,
         config: &SearchConfig,
         min_overlap: usize,
+        metric: &impl Fn(&K) -> Result<Option<Metric>, IndexError>,
+        tie: &impl Fn(&K, &K) -> Ordering,
     ) -> Result<Option<K>, IndexError> {
         let n = query.len();
         let mut features = Vec::with_capacity(n);
@@ -116,11 +119,7 @@ where
         for &(feature, _) in &features[..prefix_len] {
             self.store.accumulate_posting(feature, &mut candidates)?;
         }
-        if let Some(threshold) = config.fp_metric_threshold {
-            candidates.retain(|key, _| {
-                self.metrics.get_metric(key).map(|metric| metric < threshold).unwrap_or(true)
-            });
-        }
+        Self::filter_fp(&mut candidates, config.fp_metric_threshold, metric)?;
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -156,7 +155,7 @@ where
         Ok(candidates
             .into_iter()
             .filter(|(_, overlap)| *overlap >= min_overlap)
-            .max_by_key(|(_, overlap)| *overlap)
+            .max_by(|(a, ao), (b, bo)| ao.cmp(bo).then_with(|| tie(a, b)))
             .map(|(key, _)| key))
     }
 
@@ -169,7 +168,11 @@ where
         let mut features: Vec<(S::Feature, usize)> = Vec::with_capacity(n);
 
         for feature in query.iter() {
-            let df = self.store.posting_list(feature)?.len();
+            let df = if config.rare_first || config.max_df.is_some() {
+                self.store.posting_len(feature)?
+            } else {
+                0
+            };
             if let Some(max_df) = config.max_df {
                 if df > max_df {
                     continue;
@@ -184,12 +187,72 @@ where
 
         let mut candidates: HashMap<K, usize> = HashMap::new();
         for (feature, _) in features {
-            for key in self.store.posting_list(feature)? {
-                *candidates.entry(key).or_default() += 1;
-            }
+            self.store.accumulate_posting(feature, &mut candidates)?;
         }
 
         Ok(candidates)
+    }
+
+    fn filter_fp(
+        candidates: &mut HashMap<K, usize>,
+        threshold: Option<Metric>,
+        metric: &impl Fn(&K) -> Result<Option<Metric>, IndexError>,
+    ) -> Result<(), IndexError> {
+        let Some(threshold) = threshold else { return Ok(()) };
+        let mut error = None;
+        candidates.retain(|key, _| match metric(key) {
+            Ok(value) => value.is_none_or(|value| value < threshold),
+            Err(e) => {
+                error = Some(e);
+                false
+            }
+        });
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Searches with externally stored FP metrics and a stable tie order.
+    pub fn get_with_metrics(
+        &self,
+        query: &S,
+        metric: impl Fn(&K) -> Result<Option<Metric>, IndexError>,
+        tie: impl Fn(&K, &K) -> Ordering,
+    ) -> Result<Option<K>, IndexError> {
+        let config = self.config();
+        let min_overlap = config
+            .min_jaccard
+            .map(|threshold| min_overlap_for_jaccard(threshold, query.len()))
+            .unwrap_or(1);
+        if config.rare_first && min_overlap > 1 {
+            return self.rare_first_best(query, &config, min_overlap, &metric, &tie);
+        }
+        Ok(self.rank(query, 1, &config, &metric, &tie)?.into_iter().next().map(|r| r.0))
+    }
+
+    fn rank(
+        &self,
+        query: &S,
+        k: usize,
+        config: &SearchConfig,
+        metric: &impl Fn(&K) -> Result<Option<Metric>, IndexError>,
+        tie: &impl Fn(&K, &K) -> Ordering,
+    ) -> Result<Vec<(K, f64)>, IndexError> {
+        if k == 0 || query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = query.len();
+        let mut candidates = self.gather_candidates(query, config)?;
+        Self::filter_fp(&mut candidates, config.fp_metric_threshold, metric)?;
+        if let Some(t) = config.min_jaccard {
+            let min_overlap = min_overlap_for_jaccard(t, n);
+            candidates.retain(|_, overlap| *overlap >= min_overlap);
+        }
+        let mut scored: Vec<_> = candidates
+            .into_iter()
+            .map(|(key, overlap)| (key, SimilarityScore::new_from_two(overlap, n, n).jaccard()))
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| tie(&b.0, &a.0)));
+        scored.truncate(k);
+        Ok(scored)
     }
 }
 
@@ -230,15 +293,7 @@ where
     type Error = IndexError;
 
     fn get(&self, query: &S) -> Result<Option<K>, Self::Error> {
-        let config = self.config();
-        let min_overlap = config
-            .min_jaccard
-            .map(|threshold| min_overlap_for_jaccard(threshold, query.len()))
-            .unwrap_or(1);
-        if config.rare_first && min_overlap > 1 {
-            return self.rare_first_best(query, &config, min_overlap);
-        }
-        Ok(self.top_k(query, 1)?.into_iter().next().map(|result| result.0))
+        self.get_with_metrics(query, |key| Ok(self.metrics.get_metric(key)), |_, _| Ordering::Equal)
     }
 
     fn put(&self, key: &K, sketch: S) -> Result<(), Self::Error> {
@@ -253,39 +308,9 @@ where
     }
 
     fn top_k(&self, query: &S, k: usize) -> Result<Vec<(K, f64)>, Self::Error> {
-        if k == 0 || query.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let config = self.config();
-        let n = query.len();
-        let mut candidates = self.gather_candidates(query, &config)?;
-
-        if let Some(threshold) = config.fp_metric_threshold {
-            candidates.retain(|key, _| {
-                self.metrics.get_metric(key).map(|m| m < threshold).unwrap_or(true)
-            });
-        }
-
-        if let Some(t) = config.min_jaccard {
-            let min_overlap = min_overlap_for_jaccard(t, n);
-            candidates.retain(|_, &mut overlap| overlap >= min_overlap);
-        }
-
-        let mut scored: Vec<(K, f64)> = candidates
-            .into_iter()
-            .map(|(key, overlap)| {
-                let score = SimilarityScore::new_from_two(overlap, n, n);
-                (key, score.jaccard())
-            })
-            .collect();
-
-        scored.sort_by(|left, right| {
-            right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        scored.truncate(k);
-
-        Ok(scored)
+        self.rank(query, k, &self.config(), &|key| Ok(self.metrics.get_metric(key)), &|_, _| {
+            Ordering::Equal
+        })
     }
 
     fn clear(&self) -> Result<(), Self::Error> {

@@ -33,6 +33,15 @@ disabled by default. Use `set_early_alpha(false)` to compute the entire delta be
 When `SearchConfig::fp_metric_threshold` is set, a completed match updates the selected
 tier's false-positive counter. Rejection by the size threshold leaves that counter unchanged.
 
+### Palantir with RocksDB
+
+Enable the optional `rocksdb` feature on `marline_palantir` to persist chunks and their
+similarity index. Building this feature requires a C++ toolchain and libclang.
+Use `RocksCatalog::open_online` with `PalantirOnline::new_rocks` and `write_rocks`,
+or `RocksCatalog::open_offline_zstd` with `PalantirScrubber::new_rocks` and `scrub_rocks`.
+Call `sync` to synchronize the write-ahead log. After reopening the same catalog mode,
+use `restore_file` with the original file or stream ID to recover its contents.
+
 ## 📦 Installation
 
 Add the following to your `Cargo.toml`:

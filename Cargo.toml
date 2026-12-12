@@ -19,7 +19,8 @@ log = "0.4.27"
 fasthash = "0.4.0"
 blake3 = "1.8.5"
 clap = { version = "4.6", features = ["derive"] }
-
+rocksdb = { version = "=0.24.0", default-features = false, features = ["bindgen-runtime"] }
+tempfile = "3"
 
 [profile.release]
 debug = true

@@ -3,7 +3,11 @@ name = "marline_palantir"
 version.workspace = true
 edition.workspace = true
 
+[features]
+rocksdb = ["dep:rocksdb"]
+
 [dependencies]
+rocksdb = { workspace = true, optional = true }
 sha2 = "0.10"
 fasthash.workspace = true
 thiserror.workspace = true
@@ -21,6 +25,9 @@ blake3.workspace = true
 marline_cli = { path = "../marline_cli" }
 serde = { version = "1", features = ["derive"] }
 csv = "1.4"
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [[bin]]
 name = "palantir_metrics"

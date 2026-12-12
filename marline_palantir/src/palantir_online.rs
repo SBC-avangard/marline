@@ -15,7 +15,7 @@ use std::hash::Hash;
 // feature-collection window inside each chunk.
 const CHUNK_MIN_SIZE: usize = 512 * KB;
 const CHUNK_AVG_SIZE: usize = MB;
-const CHUNK_MAX_SIZE: usize = 2 * MB;
+pub(crate) const CHUNK_MAX_SIZE: usize = 2 * MB;
 
 pub trait OnlineSBC<
     S,
@@ -42,6 +42,8 @@ pub struct PalantirOnline<
     encoder: E,
     delta_promote_threshold: Option<f64>,
     early_alpha: bool,
+    #[cfg(feature = "rocksdb")]
+    disk_search: SearchConfig,
     track_fp: bool,
     /// Compute super-features with a second scan over each chunk (baseline
     /// two-pass mode) instead of reusing raw features collected during chunking.
@@ -156,6 +158,8 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
             encoder,
             delta_promote_threshold: None,
             early_alpha: true,
+            #[cfg(feature = "rocksdb")]
+            disk_search: search_config.clone(),
             track_fp: search_config.fp_metric_threshold.is_some(),
             naive: false,
             chunks_processed: 0,
@@ -184,6 +188,70 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
     /// features collected during chunking are reused (`generate_from_raw`).
     pub fn set_naive(&mut self, naive: bool) {
         self.naive = naive;
+    }
+}
+
+#[cfg(feature = "rocksdb")]
+impl
+    PalantirOnline<crate::sf_generator::PalantirHasher, [u8; 32], crate::encoder::GdeltaEncoder, 3>
+{
+    /// Constructs the three-tier online writer for a RocksDB catalog.
+    pub fn new_rocks(search: SearchConfig) -> Self {
+        Self::new(
+            crate::sf_generator::PalantirHasher::persistent(0),
+            crate::encoder::GdeltaEncoder,
+            TierConfig::new([4, 3, 2]),
+            crate::lifecycle_manager::LifecycleManager::<3>::default_configs(),
+            search,
+        )
+    }
+
+    /// Writes one input stream and publishes its order under a caller-chosen ID.
+    pub fn write_rocks(
+        &self,
+        catalog: &mut crate::rocks_catalog::RocksCatalog,
+        id: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        use crate::rocks_catalog::DiskPolicy;
+        use std::io;
+
+        catalog.require_mode(true)?;
+        if catalog.file_exists(id)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "stream id exists in catalog",
+            ));
+        }
+        let mut order = Vec::new();
+        for (chunk, raw) in FastCDC::new(data, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE) {
+            let bytes = &data[chunk.offset..chunk.offset + chunk.length];
+            let hash = *blake3::hash(bytes).as_bytes();
+            if !catalog.contains(&hash)? {
+                let raw = if self.naive {
+                    let recomputed = collect_raw_features(bytes, CHUNK_MIN_SIZE);
+                    debug_assert_eq!(recomputed, raw, "two-pass features must equal in-pass");
+                    recomputed
+                } else {
+                    raw
+                };
+                let features = self.sf_gen.generate_from_raw(&raw);
+                let features = std::array::from_fn(|i| features[i].value());
+                catalog.put_chunk(
+                    hash,
+                    bytes,
+                    &features,
+                    DiskPolicy {
+                        search: &self.disk_search,
+                        alpha: self.delta_promote_threshold,
+                        early: self.early_alpha,
+                    },
+                    &self.encoder,
+                )?;
+            }
+            order.push(hash);
+        }
+        catalog.put_file(id, &order)
     }
 }
 
@@ -307,5 +375,31 @@ mod tests {
             let remaining = w.metadata_manager.lookup_super_features(&features);
             assert_eq!(remaining.map(|(b, _)| *b.hash()), alpha.map(|_| root));
         }
+    }
+
+    #[test]
+    #[cfg(feature = "rocksdb")]
+    fn test_online_rocks_reopens_and_appends() -> std::io::Result<()> {
+        use crate::rocks_catalog::RocksCatalog;
+        let (base, next) = samples();
+        let directory = tempfile::tempdir()?;
+        let writer = PalantirOnline::new_rocks(SearchConfig::default());
+        {
+            let mut catalog = RocksCatalog::open_online(directory.path())?;
+            writer.write_rocks(&mut catalog, 0, &base)?;
+            catalog.sync()?;
+            catalog.flush()?;
+        }
+        assert!(RocksCatalog::open(directory.path(), 42).is_err());
+        {
+            let mut catalog = RocksCatalog::open_online(directory.path())?;
+            assert_eq!(catalog.restore_file(0)?, base);
+            writer.write_rocks(&mut catalog, 1, &next)?;
+            assert_eq!(catalog.stats().deltas, 1);
+            catalog.sync()?;
+        }
+        let catalog = RocksCatalog::open_online(directory.path())?;
+        assert_eq!(catalog.restore_file(1)?, next);
+        Ok(())
     }
 }

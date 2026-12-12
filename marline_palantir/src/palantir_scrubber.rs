@@ -42,6 +42,8 @@ pub struct PalantirScrubber<
     fp_threshold: f64,
     delta_promote_threshold: Option<f64>,
     early_alpha: bool,
+    #[cfg(feature = "rocksdb")]
+    disk_search: SearchConfig,
     /// Total chunks processed.
     chunks_processed: u64,
     /// Count of chunks stored as deltas.
@@ -84,6 +86,8 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E, const N: us
             fp_threshold: 0.9,
             delta_promote_threshold: None,
             early_alpha: true,
+            #[cfg(feature = "rocksdb")]
+            disk_search: search_config,
             chunks_processed: 0,
             delta_stored: 0,
             delta_bases: HashMap::new(),
@@ -122,6 +126,67 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E, const N: us
 
     pub fn update(&self) -> Result<(), IndexError> {
         self.metadata_manager.finish_version()
+    }
+}
+
+#[cfg(feature = "rocksdb")]
+impl
+    PalantirScrubber<
+        crate::sf_generator::PalantirHasher,
+        [u8; 32],
+        crate::encoder::GdeltaEncoder,
+        3,
+    >
+{
+    /// Constructs the 4/3/2 offline scrubber for a RocksDB catalog.
+    pub fn new_rocks(search: SearchConfig) -> Self {
+        Self::new(
+            crate::sf_generator::PalantirHasher::persistent(0),
+            crate::encoder::GdeltaEncoder,
+            TierConfig::new([4, 3, 2]),
+            crate::lifecycle_manager::LifecycleManager::<3>::default_configs(),
+            search,
+        )
+    }
+
+    /// Chunks and writes one file, publishing its restore order after its chunks.
+    /// Feature coefficients are taken from the persistent catalog.
+    pub fn scrub_rocks(
+        &self,
+        catalog: &mut crate::rocks_catalog::RocksCatalog,
+        id: u64,
+        data: &[u8],
+    ) -> io::Result<()> {
+        use chunkfs::chunkers::{FastChunker, SizeParams};
+        use chunkfs::Chunker;
+        use sha2::{Digest, Sha256};
+
+        catalog.require_mode(false)?;
+        if catalog.file_exists(id)? {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file id exists in catalog"));
+        }
+        let mut chunker = FastChunker::new(SizeParams::new(8192, 32768, 65536));
+        let mut order = Vec::with_capacity(chunker.estimate_chunk_count(data));
+        for chunk in chunker.chunk_data(data, Vec::new()) {
+            let bytes = &data[chunk.range()];
+            let hash = Sha256::digest(bytes).into();
+            if !catalog.contains(&hash)? {
+                let features = catalog.features(bytes);
+                catalog.put_chunk(
+                    hash,
+                    bytes,
+                    &features,
+                    crate::rocks_catalog::DiskPolicy {
+                        search: &self.disk_search,
+                        alpha: self.delta_promote_threshold,
+                        early: self.early_alpha,
+                    },
+                    &self.encoder,
+                )?;
+            }
+            order.push(hash);
+        }
+        catalog.put_file(id, &order)
     }
 }
 

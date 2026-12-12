@@ -252,19 +252,52 @@ pub fn gdelta_diff_below_limit(
         return (new_chunk.len() < limit).then(|| new_chunk.to_vec());
     }
 
-    let move_bts = 64 / WORD_SIZE;
     let mask_bts = (base_chunk.len() as f64).log2() as usize;
     let mut offsets = HashMap::with_capacity(base_chunk.len());
+    index_offsets(base_chunk, mask_bts, |hash, offset| {
+        offsets.insert(hash, offset);
+    });
+
+    gdelta_diff_from_offsets(new_chunk, base_chunk, |hash| offsets.get(&hash).copied(), limit)
+}
+
+/// Equivalent raw Gdelta with a reusable direct lookup table for bounded-size online chunks.
+/// A bucket keeps the last offset, just as the hash map does. Zero denotes an empty bucket.
+pub fn gdelta_diff_with_scratch(
+    new_chunk: &[u8],
+    base_chunk: &[u8],
+    limit: usize,
+    offsets: &mut Vec<u32>,
+) -> Option<Vec<u8>> {
+    if base_chunk.len() < 16 || new_chunk.len() < 16 || base_chunk.len() > 2 * 1024 * 1024 {
+        return gdelta_diff_below_limit(new_chunk, base_chunk, limit);
+    }
+    let mask_bts = (base_chunk.len() as f64).log2() as usize;
+    offsets.clear();
+    offsets.resize(1 << mask_bts, 0);
+    index_offsets(base_chunk, mask_bts, |hash, offset| offsets[hash as usize] = offset as u32);
+    gdelta_diff_from_offsets(
+        new_chunk,
+        base_chunk,
+        |hash| {
+            let offset = offsets[hash as usize];
+            (offset != 0).then_some(offset as usize)
+        },
+        limit,
+    )
+}
+
+fn index_offsets(base_chunk: &[u8], mask_bts: usize, mut insert: impl FnMut(u64, usize)) {
+    const WORD_SIZE: usize = 16;
+    let move_bts = 64 / WORD_SIZE;
     let mut fp = 0u64;
     for &byte in &base_chunk[..WORD_SIZE - 1] {
         fp = (fp << move_bts).wrapping_add(gear(byte));
     }
     for i in WORD_SIZE..(base_chunk.len() - WORD_SIZE + 1) {
         fp = (fp << move_bts).wrapping_add(gear(base_chunk[i + WORD_SIZE - 1]));
-        offsets.insert(fp >> (64 - mask_bts), i);
+        insert(fp >> (64 - mask_bts), i);
     }
-
-    gdelta_diff_from_offsets(new_chunk, base_chunk, |hash| offsets.get(&hash).copied(), limit)
 }
 
 /// Compute delta using a precomputed Gdelta manifest.
@@ -334,6 +367,9 @@ fn gdelta_diff_from_offsets(
                 let insert_data_len = j - anchor;
                 if insert_data_len > 0 {
                     let insert_data = &new_chunk[anchor..j];
+                    if delta_code.len().saturating_add(3 + insert_data_len + 6) >= limit {
+                        return None;
+                    }
                     let mut instruction = insert_data_len.to_ne_bytes();
                     instruction[2] |= 1 << 7;
                     delta_code.extend_from_slice(&instruction[..3]);
@@ -357,6 +393,9 @@ fn gdelta_diff_from_offsets(
 
         if j >= new_chunk.len() - WORD_SIZE {
             let insert_data_len = new_chunk.len() - anchor;
+            if delta_code.len().saturating_add(3 + insert_data_len) >= limit {
+                return None;
+            }
             let insert_data = &new_chunk[anchor..];
             let mut instruction = insert_data_len.to_ne_bytes();
             instruction[2] |= 1 << 7;
@@ -445,6 +484,22 @@ mod tests {
         assert_eq!(gdelta_diff_below_limit(&new, &base, full.len() + 1), Some(full.clone()));
         assert_eq!(gdelta_diff_below_limit(&new, &base, full.len()), None);
         assert_eq!(decode(&base, &full), new);
+    }
+
+    #[test]
+    fn scratch_offsets_preserve_gdelta_and_boundary() {
+        let mut offsets = Vec::new();
+        for size in [15, 16, 31, 32, 513, 8192, 1 << 20] {
+            let base = pattern(size, 3);
+            let mut new = base.clone();
+            new[size / 2] ^= 0x55;
+            let full = gdelta_diff(&new, &base);
+            assert_eq!(
+                gdelta_diff_with_scratch(&new, &base, full.len() + 1, &mut offsets),
+                Some(full.clone())
+            );
+            assert_eq!(gdelta_diff_with_scratch(&new, &base, full.len(), &mut offsets), None);
+        }
     }
 
     #[test]
