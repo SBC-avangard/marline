@@ -41,9 +41,9 @@ chunkfs = { git = "https://github.com/Piletskii-Oleg/chunkfs.git", features = ["
 use chunkfs::chunkers::{SizeParams, SuperChunker};
 use chunkfs::hashers::Sha256Hasher;
 use chunkfs::FileSystem;
-use marline_scrub::{clusterer, decoder, encoder, hasher};
+use marline_scrub::{clusterer, decoder, encoder};
 use marline_scrub::{SBCMap, SBCScrubber};
-use marline_sketcher::SBCHash;
+use marline_sketcher::{AronovichHasher, SpeedSketchConfig};
 use std::collections::HashMap;
 
 fn main() -> std::io::Result<()> {
@@ -51,16 +51,18 @@ fn main() -> std::io::Result<()> {
     let data = vec![10; 1024 * 1024];
     
     // Configure chunking parameters
-    let chunk_size = SizeParams::new(2 * 1024, 8 * 1024, 16 * 1024);
+    let chunk_size = SizeParams::new(4 * 1024, 8 * 1024, 64 * 1024);
+    let masks = SpeedSketchConfig::new(8, 5, 12345)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     
     // Initialize filesystem with SBC scrubber
     let mut fs = FileSystem::new_with_scrubber(
         HashMap::default(),
         SBCMap::new(decoder::GdeltaDecoder::new(false)),
         Box::new(SBCScrubber::new(
-            hasher::AronovichHasher,
+            AronovichHasher,
             clusterer::GraphClusterer::default(),
-            encoder::GdeltaEncoder::new(false),
+            encoder::GdeltaEncoder::with_sketch_config(false, masks),
         )),
         Sha256Hasher::default(),
     );
@@ -135,6 +137,47 @@ Example applications and benchmarks.
 |-------------------|-------------|------|
 | `AronovichHasher` | Similarity-based hash | Medium |
 | `OdessHasher`     | Advanced sketching | Fast |
+| `SpeedSketchHasher` | Mask-based sketching | Fast |
+
+### FastCDC and SpeedSketch benchmark
+
+The `marline` binary requires three FastCDC chunk sizes in bytes and three SpeedSketch mask
+parameters. Set `--cdc-min`, `--cdc-avg`, and `--cdc-max` in ascending order, with equal sizes
+allowed. Supply `--feature-popcount`, `--bloom-popcount`, and `--mask-seed` explicitly.
+
+Gdelta compresses delta instructions with Zstd level 3 by default. Use `--no-zstd` to store
+uncompressed deltas.
+
+Use SpeedSketch mask parameters tested with your FastCDC chunk sizes and representative input.
+Some valid masks can group many distinct chunks under the same feature. If more than 65,536
+deltas share a feature and a base chunk, Gdelta can reuse a delta number and overwrite a
+previously stored delta. When trying a new combination, verify that reading after scrubbing
+restores the original bytes.
+
+For FastCDC with 4/8/64 KiB minimum/target average/maximum chunk sizes, the recommended mask
+parameters are `feature_popcount = 8`, `bloom_popcount = 5`, and `seed = 12345`.
+
+```sh
+cargo run --release --bin marline -- \
+  --cdc-min 4096 --cdc-avg 8192 --cdc-max 65536 \
+  --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345
+```
+
+### SpeedSketch mask configuration from Rust
+
+`SpeedSketchConfig` generates one mask set from two popcounts and a deterministic seed when
+you create the configuration. The same masks are reused for the whole run.
+
+```rust
+use marline_scrub::{clusterer, SBCScrubber};
+use marline_sketcher::SpeedSketchConfig;
+
+let config = SpeedSketchConfig::new(8, 5, 12345)?;
+let scrubber = SBCScrubber::new_speedsketch(config, clusterer::EqClusterer::new(0), false);
+```
+
+`SBCScrubber::new_speedsketch` shares the same generated configuration between the hasher and
+the delta encoder, so their sketches always use the same masks and configuration identifier.
 
 ## 📊 Performance
 

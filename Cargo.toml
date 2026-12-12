@@ -19,6 +19,8 @@ log = "0.4.27"
 fasthash = "0.4.0"
 blake3 = "1.8.5"
 clap = { version = "4.6", features = ["derive"] }
+fastcdc = "3"
+marline_cli = { path = "marline_cli" }
 
 
 [profile.release]
