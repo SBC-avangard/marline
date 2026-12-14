@@ -168,4 +168,4 @@ Batch сливает локальные агрегаты в recorder в `Drop`. 
 
 `clear()` инвалидирует уже созданные batch: их локальные samples не попадут обратно в очищенный recorder. Batch, созданный после очистки, агрегирует данные как обычно.
 
-Для бинарника workspace можно отключить recorder вместе со всем instrumentation командой `cargo run -p marline --no-default-features`. По умолчанию пакет `marline` включает `runtime-metrics`, но сбор самих samples включается только переменной окружения `MARLINE_METRICS`.
+Чтобы собрать и запустить `marline` без инструментации, добавьте `--no-default-features` перед разделителем `--` в команде запуска бенчмарка. По умолчанию пакет `marline` включает `runtime-metrics`, а запись замеров включается переменной окружения `MARLINE_METRICS`. [Команда запуска бенчмарка](../README.md#fastcdc-and-speedsketch-benchmark)

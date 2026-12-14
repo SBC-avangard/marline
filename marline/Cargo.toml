@@ -5,6 +5,8 @@ edition.workspace = true
 
 
 [dependencies]
+fastcdc.workspace = true
+marline_cli.workspace = true
 marline_scrub = { path = "../marline_scrub", default-features = false }
 marline_metrics = { path = "../marline_metrics", optional = true }
 

@@ -13,7 +13,7 @@ pub struct GdeltaEncoder;
 
 impl Encoder for GdeltaEncoder {
     fn encode(&self, new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
-        ScrubGdeltaEncoder::default().encode_data(new_chunk, base_chunk)
+        ScrubGdeltaEncoder::encode_data(new_chunk, base_chunk)
     }
 
     fn encode_with_manifest(
@@ -22,7 +22,7 @@ impl Encoder for GdeltaEncoder {
         base_chunk: &[u8],
         manifest: &HashMap<u64, u32>,
     ) -> Vec<u8> {
-        ScrubGdeltaEncoder::default().encode_data_with_manifest(new_chunk, base_chunk, manifest)
+        ScrubGdeltaEncoder::encode_data_with_manifest(new_chunk, base_chunk, manifest)
     }
 
     fn name(&self) -> &'static str {

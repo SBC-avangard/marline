@@ -5,8 +5,8 @@ ChunkFS (public GitHub dependency). Build and run requirements: see README.md.
 
 ## 1. Repository layout and crate map
 
-- `marline` — example application and benchmark driver (`src/main.rs`, run with `cargo run --bin marline`); depends
-  on `marline_scrub`, `marline_sketcher` and `chunkfs`
+- `marline` — example application and benchmark driver (`src/main.rs`), with required FastCDC and SpeedSketch
+  arguments documented in README.md
 - `marline_scrub` — core SBC pipeline: `SBCScrubber`, `SBCMap`, encoders (`GdeltaEncoder`, `XdeltaEncoder`,
   `ZdeltaEncoder`, `DdeltaEncoder`, `LevenshteinEncoder`), decoders, clusterers (`GraphClusterer`, `EqClusterer`)
 - `marline_sketcher` — similarity hashing: `SBCHash`/`SBCHasher` traits, `AronovichHasher`, `OdessHasher`,
@@ -14,7 +14,7 @@ ChunkFS (public GitHub dependency). Build and run requirements: see README.md.
 - `marline_delta` — delta-encoding utilities shared by the other crates
 - `marline_palantir` — Palantir pipeline: lifecycle tiers, super-feature generator, FP/SF tables, storage backends
   (mock RocksDB), metadata manager; binaries `palantir_backup_bench`, `palantir_metrics`
-- `marline_cli` — clap-only command-line argument layer for `palantir_metrics`: `Cli`, `Regime`, `EncoderKind`
+- `marline_cli` — clap-only command-line arguments for the Marline and Palantir benchmarks
 - `marline_index` — sketch-based similarity search index: `SketchIndexApi` trait, `InvertedSketchIndex`,
   `HeuristicInvertedSketchIndex`, `IndexStorage` storage trait; criterion bench `benches/throughput.rs` (harness=false)
 
@@ -62,7 +62,9 @@ cargo fmt -- --check
 cargo clippy --all-targets --tests -- -D warnings
 cargo build --all-features --verbose
 cargo test --verbose
-cargo run --bin marline --verbose --release
+cargo run --bin marline --verbose --release -- \
+  --cdc-min 4096 --cdc-avg 8192 --cdc-max 65536 \
+  --feature-popcount 8 --bloom-popcount 5 --mask-seed 12345
 ```
 
 ## 4. Code conventions
@@ -95,6 +97,8 @@ cargo run --bin marline --verbose --release
   with tests in this style.
 - **Integration tests** live in `tests/` at the crate root and exercise the public API:
   `marline_scrub/tests/{gdelta_tests,sbc_tests}.rs`, `marline_palantir/tests/palantir_pipeline_tests.rs`.
+- **Raw bytes**: compare byte buffers with `assert!(actual == expected, "recovered data differs")`.
+  `assert_eq!` can dump both buffers on failure. Use it for lengths, counters, and metadata.
 - **Benchmarks**: criterion in `benches/` (`marline_index/benches/throughput.rs` with `harness = false`); data
   format is part of the benchmark, so keep them runnable with `cargo bench -p marline_index`.
 - CI runs `cargo test --verbose` on every push.

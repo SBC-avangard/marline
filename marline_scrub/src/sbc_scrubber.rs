@@ -1,8 +1,8 @@
 use crate::clusterer::Clusterer;
 use crate::decoder::Decoder;
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, GdeltaEncoder};
 use crate::{ChunkType, SBCHash, SBCKey, SBCMap};
-use marline_sketcher::SBCHasher;
+use marline_sketcher::{SBCHasher, SpeedSketchConfig, SpeedSketchHash, SpeedSketchHasher};
 
 use chunkfs::{
     ChunkHash, Data, DataContainer, Database, IterableDatabase, Scrub, ScrubMeasurements,
@@ -210,19 +210,22 @@ impl<D: Decoder, Hash: SBCHash> IterableDatabase<SBCKey<Hash>, Vec<u8>> for SBCM
 /// use chunkfs::FileSystem;
 /// use marline_scrub::{SBCMap, SBCScrubber};
 /// use marline_scrub::{decoder, encoder, clusterer};
+/// use marline_sketcher::SpeedSketchConfig;
 /// use std::collections::HashMap;
 /// use std::io;
 ///
 /// fn main() -> io::Result<()> {
 ///     let data = vec![10; 1024 * 1024];
 ///     let chunk_size = SizeParams::new(2 * 1024, 8 * 1024, 16 * 1024);
+///     let masks = SpeedSketchConfig::new(8, 5, 12345)
+///         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 ///     let mut fs = FileSystem::new_with_scrubber(
 ///         HashMap::default(),
 ///         SBCMap::new(decoder::GdeltaDecoder::default()),
 ///         Box::new(SBCScrubber::new(
 ///             marline_sketcher::AronovichHasher,
 ///             clusterer::GraphClusterer::default(),
-///             encoder::GdeltaEncoder::default(),
+///             encoder::GdeltaEncoder::with_sketch_config(false, masks),
 ///         )),
 ///         Sha256Hasher::default(),
 ///     );
@@ -298,6 +301,23 @@ where
     pub fn with_metrics(mut self, recorder: MetricsRecorder) -> Self {
         self.metrics = Some(recorder);
         self
+    }
+}
+
+impl<C> SBCScrubber<SpeedSketchHash, SpeedSketchHasher, C, GdeltaEncoder>
+where
+    C: Clusterer<SpeedSketchHash>,
+{
+    /// Creates a SpeedSketch scrubber from one mask configuration.
+    ///
+    /// The configuration generates its masks once and is shared by the hasher and the delta
+    /// encoder, so both sides use the same masks and configuration identifier.
+    pub fn new_speedsketch(config: SpeedSketchConfig, clusterer: C, zstd_flag: bool) -> Self {
+        SBCScrubber::new(
+            SpeedSketchHasher::with_config(config.clone()),
+            clusterer,
+            GdeltaEncoder::with_sketch_config(zstd_flag, config),
+        )
     }
 }
 
