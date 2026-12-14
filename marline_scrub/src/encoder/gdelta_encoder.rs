@@ -238,7 +238,7 @@ impl GdeltaEncoder {
     /// passed to the latter must index the base by words of this length.
     pub const WORD_SIZE: usize = 16;
 
-    pub fn encode_data(&self, new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
+    pub fn encode_data(new_chunk: &[u8], base_chunk: &[u8]) -> Vec<u8> {
         if new_chunk.len() < Self::WORD_SIZE || base_chunk.len() < Self::WORD_SIZE {
             return new_chunk.to_vec();
         }
