@@ -60,9 +60,15 @@ where
 
         let n = query.len();
         let mut candidates: HashMap<K, usize> = HashMap::new();
-        for feature in query.iter() {
+        let mut features = query.iter().peekable();
+        while let Some(feature) = features.next() {
+            let mut multiplicity = 1;
+            while features.next_if_eq(&feature).is_some() {
+                multiplicity += 1;
+            }
+
             for key in self.store.posting_list(feature)? {
-                *candidates.entry(key).or_default() += 1;
+                *candidates.entry(key).or_default() += multiplicity;
             }
         }
 
@@ -91,10 +97,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::store::IndexStorage;
+    use crate::index::store::{IndexStorage, InvertedStorage};
     use crate::sketch::{U32Sketch, U64Sketch};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[derive(Default)]
+    struct RecordingStore {
+        storage: IndexStorage<u64, u32>,
+        lookups: Mutex<Vec<u32>>,
+    }
+
+    impl InvertedStorage<u64, u32> for RecordingStore {
+        fn posting_list(&self, feature: u32) -> Result<Vec<u64>, IndexError> {
+            self.lookups.lock().unwrap().push(feature);
+            self.storage.posting_list(feature)
+        }
+
+        fn insert_posting(&self, feature: u32, key: u64) -> Result<(), IndexError> {
+            self.storage.insert_posting(feature, key)
+        }
+
+        fn remove_posting(&self, feature: u32, key: &u64) -> Result<(), IndexError> {
+            self.storage.remove_posting(feature, key)
+        }
+
+        fn len_postings(&self) -> Result<usize, IndexError> {
+            self.storage.len_postings()
+        }
+
+        fn clear_postings(&self) -> Result<(), IndexError> {
+            self.storage.clear_postings()
+        }
+    }
+
+    impl Store<u64, U32Sketch<3>> for RecordingStore {
+        fn insert_entry(&self, key: u64, sketch: U32Sketch<3>) -> Result<(), IndexError> {
+            self.storage.insert_entry(key, sketch)
+        }
+
+        fn remove_entry(&self, key: &u64) -> Result<(), IndexError> {
+            <IndexStorage<u64, u32> as Store<u64, U32Sketch<3>>>::remove_entry(&self.storage, key)
+        }
+    }
 
     fn idx() -> InvertedSketchIndex<u64, U32Sketch<6>, IndexStorage<u64, u32>> {
         InvertedSketchIndex::new(IndexStorage::new())
@@ -142,6 +187,17 @@ mod tests {
         assert!((results[0].1 - 1.0).abs() < 1e-6);
         assert!((results[1].1 - 3.0 / 9.0).abs() < 1e-6);
         assert!((results[2].1 - 2.0 / 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_top_k_scans_repeated_query_feature_once() {
+        let index = InvertedSketchIndex::new(RecordingStore::default());
+        index.put(&42, U32Sketch::new([1, 3, 4])).unwrap();
+
+        let results = index.top_k(&U32Sketch::new([1, 1, 2]), 5).unwrap();
+
+        assert!(results == [(42, 0.5)]);
+        assert!(index.into_store().lookups.into_inner().unwrap() == [1, 2]);
     }
 
     #[test]
