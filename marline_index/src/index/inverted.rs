@@ -196,8 +196,8 @@ mod tests {
 
         let results = index.top_k(&U32Sketch::new([1, 1, 2]), 5).unwrap();
 
-        assert_eq!(results, vec![(42, 0.5)]);
-        assert_eq!(index.into_store().lookups.into_inner().unwrap(), vec![1, 2]);
+        assert!(results == [(42, 0.5)]);
+        assert!(index.into_store().lookups.into_inner().unwrap() == [1, 2]);
     }
 
     #[test]
