@@ -182,16 +182,18 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    /// How long a test that should finish at once may run before it is failed
-    /// as hung.
+    /// Time limit for a test that should finish at once.
+    ///
+    /// A test that runs longer is failed as hung.
     const HANG_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn sfs(values: [u32; 2]) -> Vec<SuperFeature> {
         values.iter().map(|&v| SuperFeature::new(0, v)).collect()
     }
 
-    /// Ends a version with the usual lifetime policy: every lifetime counts
-    /// down by one, and blocks that reach zero expire. Returns the expired ones.
+    /// Ends a version with the usual lifetime policy and returns the expired blocks.
+    ///
+    /// Every lifetime counts down by one, and blocks that reach zero expire.
     fn next_version(table: &SFTable<[u8; 32], 2>) -> Vec<BlockID<[u8; 32]>> {
         table.update_and_clean(|m| m - 1, |m| m == 0).unwrap()
     }
@@ -249,8 +251,9 @@ mod tests {
         assert!(table.nearest(&sfs([51, 51])).is_none(), "orphan sketch must be removed");
     }
 
-    /// Runs `f` on its own thread and fails the test if it takes longer than
-    /// [`HANG_TIMEOUT`], so that a hang fails CI instead of stalling it.
+    /// Runs `f` on its own thread and fails the test after [`HANG_TIMEOUT`].
+    ///
+    /// This way a hang fails CI instead of stalling it.
     fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {

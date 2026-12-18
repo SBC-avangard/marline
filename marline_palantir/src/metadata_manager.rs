@@ -114,9 +114,10 @@ impl<H: ChunkHash + Send + Sync, const N: usize> MetadataManager<H, N> {
         }
     }
 
-    /// Ends a version: ages the lifetime of every block in every tier, removes
-    /// the expired ones, and returns the blocks that dropped out of every tier:
-    /// no super-feature of theirs can match any more.
+    /// Ends a version and returns the blocks that dropped out of every tier.
+    ///
+    /// Ages the lifetime of every block in every tier and removes the expired ones.
+    /// No super-feature of a returned block can match any more.
     pub fn expire_version(&self) -> Result<Vec<BlockID<H>>, IndexError> {
         let mut expired = HashSet::new();
         for (id, table) in self.sf_tables.iter().enumerate() {

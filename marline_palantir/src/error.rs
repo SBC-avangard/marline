@@ -28,8 +28,9 @@ pub enum PalantirError {
     #[error("no stored block with fingerprint {0}")]
     UnknownBlock(String),
 
-    /// The store contradicts itself, e.g. a delta whose base is not an
-    /// independent block.
+    /// The store contradicts itself.
+    ///
+    /// For example, a delta whose base is not an independent block.
     #[error("corrupt store: {0}")]
     CorruptStore(String),
 }
