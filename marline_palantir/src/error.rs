@@ -20,10 +20,6 @@ pub enum PalantirError {
     #[error("super-feature index failed")]
     Index(#[source] IndexError),
 
-    /// Reading the input stream failed.
-    #[error("reading input failed")]
-    Read(#[source] std::io::Error),
-
     /// Lossless (de)compression of a stored block failed.
     #[error("compression failed")]
     Compression(#[source] std::io::Error),

@@ -26,10 +26,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::io::Read;
 
 use chunkfs::ChunkHash;
-use marline_cdc::{collect_raw_features, FastCDC, StreamCDC, StreamError};
+use marline_cdc::{collect_raw_features, FastCDC};
 use marline_index::heuristic_index::SearchConfig;
 use marline_utils::{KB, MB};
 
@@ -78,16 +77,6 @@ pub trait OnlineSBC<
     /// counted in [`OnlineSBC::bytes_stored`], but their recipe is lost.
     /// Writing the same data again deduplicates against them.
     fn write(&mut self, data: &[u8]) -> Result<Vec<H>, PalantirError>;
-
-    /// Like [`OnlineSBC::write`], but reads the input incrementally from
-    /// `reader`, so it never needs the input in memory whole. Gives the same
-    /// chunks and recipe as `write` on the same bytes.
-    ///
-    /// # Errors
-    ///
-    /// As [`OnlineSBC::write`], plus [`PalantirError::Read`] if `reader`
-    /// fails and [`PalantirError::ChunkError`] if the chunker does.
-    fn write_stream<R: Read>(&mut self, reader: R) -> Result<Vec<H>, PalantirError>;
 
     /// Restores the original bytes of the chunk with fingerprint `hash`.
     ///
@@ -218,19 +207,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> OnlineSBC<S, [u8; 32]
             FastCDC::new(data, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE)
         {
             let bytes = &data[chunk.offset..chunk.offset + chunk.length];
-            recipe.push(self.process_chunk(Cow::Borrowed(bytes), &in_pass_features)?);
-        }
-        Ok(recipe)
-    }
-
-    fn write_stream<R: Read>(&mut self, reader: R) -> Result<Vec<[u8; 32]>, PalantirError> {
-        let mut recipe = Vec::new();
-        for item in StreamCDC::new(reader, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE) {
-            let (chunk, in_pass_features) = item.map_err(|e| match e {
-                StreamError::IoError(e) => PalantirError::Read(e),
-                other => PalantirError::ChunkError(other.to_string()),
-            })?;
-            recipe.push(self.process_chunk(Cow::Owned(chunk.data), &in_pass_features)?);
+            recipe.push(self.process_chunk(bytes, &in_pass_features)?);
         }
         Ok(recipe)
     }
@@ -278,16 +255,16 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
     /// storage → metadata update. Returns its fingerprint.
     fn process_chunk(
         &mut self,
-        bytes: Cow<'_, [u8]>,
+        bytes: &[u8],
         in_pass_features: &[u32; 12],
     ) -> Result<[u8; 32], PalantirError> {
-        let hash = *blake3::hash(&bytes).as_bytes();
+        let hash = *blake3::hash(bytes).as_bytes();
         if self.metadata_manager.lookup_fingerprint(&hash).is_some() {
             self.refresh_duplicate(hash, bytes, in_pass_features);
         } else {
-            let sfs = self.super_features(&bytes, in_pass_features);
+            let sfs = self.super_features(bytes, in_pass_features);
             let stored_as_delta = match &sfs {
-                Some(sfs) => self.try_store_delta(hash, &bytes, sfs)?,
+                Some(sfs) => self.try_store_delta(hash, bytes, sfs)?,
                 None => false,
             };
             if !stored_as_delta {
@@ -302,11 +279,11 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
     /// the chunk is indexed and cached again from the duplicate's bytes.
     /// Duplicates of delta chunks, and of chunks without SFs, have no SFs to
     /// renew.
-    fn refresh_duplicate(&mut self, hash: [u8; 32], bytes: Cow<'_, [u8]>, in_pass: &[u32; 12]) {
+    fn refresh_duplicate(&mut self, hash: [u8; 32], bytes: &[u8], in_pass: &[u32; 12]) {
         if !matches!(self.store.get(&hash), Some(StoredBlock::Independent(_))) {
             return;
         }
-        let Some(sfs) = self.super_features(&bytes, in_pass) else {
+        let Some(sfs) = self.super_features(bytes, in_pass) else {
             return;
         };
         if !self.bases.contains_key(&hash) {
@@ -374,10 +351,10 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
     fn store_independent(
         &mut self,
         hash: [u8; 32],
-        bytes: Cow<'_, [u8]>,
+        bytes: &[u8],
         sfs: Option<Vec<SuperFeature>>,
     ) -> Result<(), PalantirError> {
-        let compressed = compress(&bytes)?;
+        let compressed = compress(bytes)?;
         self.delta_filter.record(bytes.len() as f64 / compressed.len() as f64);
         self.stored_bytes += compressed.len();
         self.store.insert(hash, StoredBlock::Independent(compressed));
@@ -392,11 +369,11 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         Ok(())
     }
 
-    /// Caches the raw bytes of a base (moved in when owned, copied when
-    /// borrowed), with its manifest if manifests are on.
-    fn cache_base(&mut self, hash: [u8; 32], bytes: Cow<'_, [u8]>) {
-        let manifest = if self.manifests { self.encoder.generate_fp_table(&bytes) } else { None };
-        self.bases.insert(hash, Entry::new(manifest, bytes.into_owned()));
+    /// Caches a copy of the raw bytes of a base, with its manifest if manifests
+    /// are on.
+    fn cache_base(&mut self, hash: [u8; 32], bytes: &[u8]) {
+        let manifest = if self.manifests { self.encoder.generate_fp_table(bytes) } else { None };
+        self.bases.insert(hash, Entry::new(manifest, bytes.to_vec()));
     }
 }
 
@@ -624,69 +601,6 @@ mod tests {
     #[test]
     fn test_round_trip_with_manifests() {
         check_round_trip(false, true);
-    }
-
-    /// Hands out at most `step` bytes per `read`, like a pipe or a socket.
-    struct ShortReads<'a> {
-        data: &'a [u8],
-        step: usize,
-    }
-
-    impl Read for ShortReads<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(self.step).min(self.data.len());
-            buf[..n].copy_from_slice(&self.data[..n]);
-            self.data = &self.data[n..];
-            Ok(n)
-        }
-    }
-
-    struct FailingReader;
-
-    impl Read for FailingReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("disk gone"))
-        }
-    }
-
-    #[test]
-    fn test_write_stream_matches_write() {
-        let v1 = random_bytes(4 * MB, 0x5EED);
-        let v2 = edited(&v1);
-
-        let mut sliced = online();
-        let s1 = sliced.write(&v1).unwrap();
-        sliced.finish_version().unwrap();
-        let s2 = sliced.write(&v2).unwrap();
-
-        let mut streamed = online();
-        let t1 = streamed.write_stream(ShortReads { data: &v1, step: 4096 }).unwrap();
-        streamed.finish_version().unwrap();
-        let t2 = streamed.write_stream(ShortReads { data: &v2, step: 4096 }).unwrap();
-
-        assert!(t1 == s1 && t2 == s2, "stream and slice must cut the same chunks");
-        assert!(streamed.delta_stored > 0, "similar version must produce deltas");
-        assert_restores(&streamed, &t1, &v1);
-        assert_restores(&streamed, &t2, &v2);
-    }
-
-    #[test]
-    fn test_write_stream_of_empty_input_stores_nothing() {
-        let mut online = online();
-        let recipe = online.write_stream(std::io::empty()).unwrap();
-
-        assert!(recipe.is_empty(), "empty input has no chunks");
-        assert_eq!(online.bytes_stored(), 0);
-    }
-
-    #[test]
-    fn test_write_stream_reports_read_error() {
-        let mut online = online();
-        let err = online.write_stream(FailingReader).unwrap_err();
-
-        assert!(matches!(err, PalantirError::Read(_)), "got {err:?}");
-        assert_eq!(err.to_string(), "reading input failed");
-        assert_eq!(online.bytes_stored(), 0);
     }
 
     #[test]
