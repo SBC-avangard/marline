@@ -54,12 +54,6 @@ where
     }
 }
 
-/// The values of one tier's super-features as the fixed-size sketch the index
-/// expects, or `None` if there are not exactly `N` of them.
-fn sketch_values<const N: usize>(features: &[SuperFeature]) -> Option<[u32; N]> {
-    (features.len() == N).then(|| std::array::from_fn(|i| features[i].value()))
-}
-
 pub struct SFTable<H: ChunkHash + Send + Sync, const N: usize> {
     index: HeuristicInvertedSketchIndex<BlockID<H>, U32Sketch<N>, SharedStore<BlockID<H>, u32>>,
     store: SharedStore<BlockID<H>, u32>,
@@ -80,7 +74,12 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
     }
 
     pub fn insert(&self, block_id: &BlockID<H>, features: &[SuperFeature], metric: Metric) {
-        let vals = sketch_values::<N>(features).unwrap();
+        let vals: [u32; N] = features
+            .iter()
+            .map(SuperFeature::value)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("features length must match table tier width N");
         self.index.put(block_id, U32Sketch::new(vals)).expect("index put failed");
         self.metrics.set_metric(block_id, metric);
     }
@@ -108,7 +107,8 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
     }
 
     pub fn nearest(&self, features: &[SuperFeature]) -> Option<BlockID<H>> {
-        let vals = sketch_values::<N>(features)?;
+        let vals: [u32; N] =
+            features.iter().map(SuperFeature::value).collect::<Vec<_>>().try_into().ok()?;
         let query = U32Sketch::new(vals);
         self.index.get(&query).unwrap_or(None)
     }
@@ -121,10 +121,10 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         self.metrics.set_metric(block_id, value);
     }
 
-    /// Finds a block sharing a super-feature with `features` and applies `f`
-    /// to its lifetime metric.
+    /// Finds a matching block and updates its lifetime metric.
     ///
-    /// A match without a metric is a block whose cleanup failed half-way (see
+    /// The block shares a super-feature with `features`, and `f` is applied to
+    /// its lifetime metric. A match without a metric is a block whose cleanup failed half-way (see
     /// [`Self::update_and_clean`]): its removal from the index is finished here
     /// and the search goes on. Each such block is tried once: if it still
     /// matches after its removal, the index cannot drop it and the search
@@ -134,7 +134,8 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         features: &[SuperFeature],
         f: impl FnOnce(Metric) -> Metric,
     ) -> Option<BlockID<H>> {
-        let vals = sketch_values::<N>(features)?;
+        let vals: [u32; N] =
+            features.iter().map(SuperFeature::value).collect::<Vec<_>>().try_into().ok()?;
         let query = U32Sketch::new(vals);
         let mut removed = HashSet::new();
         loop {
@@ -151,6 +152,8 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         }
     }
 
+    /// Ages every block's lifetime and drops the expired blocks.
+    ///
     /// Applies `update_fn` to the lifetime metric of every block, then drops
     /// the blocks for which `cleanup_fn` holds: their metric and their sketch,
     /// so expired super-features no longer match. Returns the dropped blocks.
@@ -191,15 +194,6 @@ mod tests {
     /// down by one, and blocks that reach zero expire. Returns the expired ones.
     fn next_version(table: &SFTable<[u8; 32], 2>) -> Vec<BlockID<[u8; 32]>> {
         table.update_and_clean(|m| m - 1, |m| m == 0).unwrap()
-    }
-
-    #[test]
-    fn test_sketch_values_needs_exactly_n_features() {
-        let three: Vec<SuperFeature> = [7, 8, 9].iter().map(|&v| SuperFeature::new(0, v)).collect();
-
-        assert!(sketch_values::<3>(&three) == Some([7, 8, 9]), "values must keep their order");
-        assert!(sketch_values::<2>(&three).is_none(), "too many features");
-        assert!(sketch_values::<4>(&three).is_none(), "too few features");
     }
 
     #[test]

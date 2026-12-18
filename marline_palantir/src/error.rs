@@ -8,6 +8,14 @@ pub enum PalantirError {
     #[error("chunking failed: {0}")]
     ChunkError(String),
 
+    /// Hashing or super-feature generation failed.
+    #[error("hashing failed: {0}")]
+    HashError(String),
+
+    /// A metadata operation failed.
+    #[error("metadata error: {0}")]
+    MetadataError(String),
+
     /// An operation on the super-feature index failed.
     #[error("super-feature index failed")]
     Index(#[source] IndexError),

@@ -157,12 +157,6 @@ where
                                             } else {
                                                 let _ =
                                                     target_map.insert(*hash, chunk_data.clone());
-                                                // Its SFs get indexed below, so it must be
-                                                // readable as a base.
-                                                self.manifest_base.insert(
-                                                    *hash,
-                                                    Entry::from(chunk_data.clone()),
-                                                )?;
                                             }
                                         }
                                         (base_chunk, Some(manifest)) => {

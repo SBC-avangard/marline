@@ -32,28 +32,27 @@ impl<K: Clone + Eq + Hash + Send + Sync> MetricsMap<K> {
         Self { data: RwLock::new(HashMap::new()) }
     }
 
-    /// Applies `update_fn` to every metric, then removes entries where `cleanup_fn` returns `true`
-    /// for the updated value. Both happen in one pass over the map.
+    /// Updates every metric and removes the entries that expire.
     ///
-    /// This is a convenience method for garbage-collecting stale entries
-    /// without holding the lock across iterator boundaries. Returns the removed
-    /// keys, so that the owner can drop whatever else it keeps for them (e.g.
-    /// their sketches in an index).
+    /// `cleanup_fn` sees the updated value. Returns the removed keys, so that the
+    /// owner can drop whatever else it keeps for them (e.g. their sketches in an index).
     pub fn update_and_clean(
         &self,
         update_fn: &mut dyn FnMut(&mut Metric),
         cleanup_fn: &dyn Fn(Metric) -> bool,
     ) -> Vec<K> {
         let mut data = self.data.write().unwrap();
-        let mut removed = Vec::new();
-        data.retain(|key, metric| {
+
+        for metric in data.values_mut() {
             update_fn(metric);
-            let expired = cleanup_fn(*metric);
-            if expired {
-                removed.push(key.clone());
-            }
-            !expired
-        });
+        }
+
+        let removed: Vec<K> =
+            data.iter().filter(|(_, &m)| cleanup_fn(m)).map(|(k, _)| k.clone()).collect();
+
+        for key in &removed {
+            data.remove(key);
+        }
         removed
     }
 }
