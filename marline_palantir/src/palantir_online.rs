@@ -13,9 +13,9 @@
 //!    per SF, only very similar chunks match) to the loosest one. The first
 //!    chunk found is the base.
 //! 4. **Delta.** The chunk is encoded as a difference from the base, and the
-//!    delta is compressed with zstd. It is kept only if it beats what zstd alone
-//!    achieves on recent chunks (see `DeltaFilter`); otherwise the chunk is stored
-//!    on its own.
+//!    delta is compressed with zstd. It is kept if it beats what zstd alone
+//!    achieves on recent chunks (see `DeltaFilter`), or if it turns out smaller
+//!    than this very chunk compressed; otherwise the chunk is stored on its own.
 //! 5. **Write.** Only chunks stored on their own get their SFs indexed, so a
 //!    base is never a delta itself and any chunk is restored in at most one
 //!    delta step.
@@ -55,8 +55,8 @@ const ZSTD_LEVEL: i32 = 0;
 
 /// How many recent chunks [`DeltaFilter`] averages over.
 ///
-/// Only chunks stored on their own count: the filter compares a delta with their
-/// average compression ratio.
+/// Only chunks that were compressed on their own count: the filter compares a delta
+/// with their average compression ratio.
 const DELTA_FILTER_WINDOW: usize = 64;
 
 /// A backup target that deduplicates and delta-compresses data as it is written.
@@ -100,7 +100,7 @@ pub trait OnlineSBC<
     /// # Errors
     ///
     /// [`PalantirError::Index`] if the SF index fails to drop an
-    /// expired block. Blocks it did drop stay dropped.
+    /// expired block. Blocks it did drop stay dropped; the others may still match.
     fn finish_version(&mut self) -> Result<(), PalantirError>;
 
     /// Total bytes the store holds.
@@ -120,6 +120,13 @@ enum StoredBlock<H> {
     Delta { base: H, delta: Vec<u8> },
 }
 
+/// A zstd-compressed delta that is not stored yet.
+#[derive(Debug)]
+struct EncodedDelta<H> {
+    base: H,
+    delta: Vec<u8>,
+}
+
 /// Decides whether a delta is worth storing.
 ///
 /// A similar-looking base does not guarantee a small delta, and a delta only
@@ -127,8 +134,10 @@ enum StoredBlock<H> {
 /// Compressing every matched chunk with zstd just to compare would double the
 /// compression work, so the filter compares with an estimate instead: the
 /// average zstd ratio (`raw size / compressed size`) of the last
-/// [`DELTA_FILTER_WINDOW`] chunks stored on their own. A delta is accepted when its own
-/// ratio (`raw chunk size / compressed delta size`) is higher.
+/// [`DELTA_FILTER_WINDOW`] chunks compressed on their own. A delta is accepted when its
+/// own ratio (`raw chunk size / compressed delta size`) is higher. A delta that is not
+/// accepted gets a second chance against the chunk's real compressed size, which is
+/// needed at that point anyway.
 #[derive(Debug)]
 struct DeltaFilter {
     ratios: VecDeque<f64>,
@@ -143,7 +152,7 @@ impl DeltaFilter {
         Self { ratios: VecDeque::with_capacity(window), sum: 0.0, window }
     }
 
-    /// Adds the compression ratio of a chunk just stored on its own.
+    /// Adds the compression ratio of a chunk just compressed on its own.
     ///
     /// Drops the oldest ratio once the window is full. `sum` is kept so that
     /// `threshold` is O(1).
@@ -278,13 +287,7 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
             self.refresh_duplicate(hash, bytes, in_pass_features);
         } else {
             let sfs = self.super_features(bytes, in_pass_features);
-            let stored_as_delta = match &sfs {
-                Some(sfs) => self.try_store_delta(hash, bytes, sfs)?,
-                None => false,
-            };
-            if !stored_as_delta {
-                self.store_independent(hash, bytes, sfs)?;
-            }
+            self.store_unique(hash, bytes, sfs)?;
         }
         Ok(hash)
     }
@@ -328,19 +331,49 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
         Some(self.sf_gen.generate_from_raw(&raw))
     }
 
-    /// Stores the chunk as a delta if a good base is found.
+    /// Stores a new chunk as a delta or on its own, whichever is expected to be smaller.
     ///
-    /// Looks for a similar chunk (tier by tier, strictest first), encodes `bytes` as a
-    /// delta from it and stores the delta if [`DeltaFilter`] accepts it. Returns whether
-    /// the chunk was stored as a delta.
-    fn try_store_delta(
+    /// A delta accepted by [`DeltaFilter`] is stored without compressing the chunk
+    /// itself. Otherwise the chunk is compressed and the smaller result wins.
+    fn store_unique(
         &mut self,
         hash: [u8; 32],
         bytes: &[u8],
+        sfs: Option<Vec<SuperFeature>>,
+    ) -> Result<(), PalantirError> {
+        let candidate = match &sfs {
+            Some(sfs) => self.encode_delta(bytes, sfs)?,
+            None => None,
+        };
+        if let Some(EncodedDelta { base, delta }) = candidate {
+            if self.delta_filter.accepts(bytes.len() as f64 / delta.len() as f64) {
+                self.store_delta(hash, base, delta);
+                return Ok(());
+            }
+            let compressed = self.compress_chunk(bytes)?;
+            if delta.len() < compressed.len() {
+                self.store_delta(hash, base, delta);
+            } else {
+                self.store_independent(hash, bytes, compressed, sfs);
+            }
+        } else {
+            let compressed = self.compress_chunk(bytes)?;
+            self.store_independent(hash, bytes, compressed, sfs);
+        }
+        Ok(())
+    }
+
+    /// Encodes the chunk against a similar one, if there is any.
+    ///
+    /// Looks for the base tier by tier, strictest first. Returns the base and the
+    /// zstd-compressed delta.
+    fn encode_delta(
+        &self,
+        bytes: &[u8],
         sfs: &[SuperFeature],
-    ) -> Result<bool, PalantirError> {
+    ) -> Result<Option<EncodedDelta<[u8; 32]>>, PalantirError> {
         let Some((base_id, _tier)) = self.metadata_manager.lookup_super_features(sfs) else {
-            return Ok(false);
+            return Ok(None);
         };
         let base = *base_id.hash();
         // Only chunks stored on their own are indexed, and all of them are
@@ -352,31 +385,35 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
             Some(manifest) => self.encoder.encode_with_manifest(bytes, entry.get_data(), manifest),
             None => self.encoder.encode(bytes, entry.get_data()),
         };
-        let delta = compress(&delta)?;
+        Ok(Some(EncodedDelta { base, delta: compress(&delta)? }))
+    }
 
-        if !self.delta_filter.accepts(bytes.len() as f64 / delta.len() as f64) {
-            return Ok(false);
-        }
+    /// Compresses a chunk and records its ratio for [`DeltaFilter`].
+    fn compress_chunk(&mut self, bytes: &[u8]) -> Result<Vec<u8>, PalantirError> {
+        let compressed = compress(bytes)?;
+        self.delta_filter.record(bytes.len() as f64 / compressed.len() as f64);
+        Ok(compressed)
+    }
+
+    /// Stores a chunk as a compressed delta from `base`.
+    fn store_delta(&mut self, hash: [u8; 32], base: [u8; 32], delta: Vec<u8>) {
         self.stored_bytes += delta.len();
         self.store.insert(hash, StoredBlock::Delta { base, delta });
         self.metadata_manager.add_fingerprint(hash, BlockID::new(hash));
         self.delta_stored += 1;
-        Ok(true)
     }
 
-    /// Stores a chunk on its own.
+    /// Stores an already compressed chunk on its own.
     ///
-    /// Compresses it with zstd and records its compression ratio for [`DeltaFilter`].
     /// A chunk with SFs can later serve as a base, so its SFs are indexed and its raw
     /// bytes cached.
     fn store_independent(
         &mut self,
         hash: [u8; 32],
         bytes: &[u8],
+        compressed: Vec<u8>,
         sfs: Option<Vec<SuperFeature>>,
-    ) -> Result<(), PalantirError> {
-        let compressed = compress(bytes)?;
-        self.delta_filter.record(bytes.len() as f64 / compressed.len() as f64);
+    ) {
         self.stored_bytes += compressed.len();
         self.store.insert(hash, StoredBlock::Independent(compressed));
 
@@ -387,7 +424,6 @@ impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8
             }
             None => self.metadata_manager.add_fingerprint(hash, BlockID::new(hash)),
         }
-        Ok(())
     }
 
     /// Caches the raw bytes of a base.
@@ -713,6 +749,25 @@ mod tests {
         let result = online.write(&edited(&v1));
 
         assert!(matches!(result, Err(PalantirError::CorruptStore(_))), "got {result:?}");
+    }
+
+    #[test]
+    fn test_delta_smaller_than_compressed_chunk_is_kept() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 34);
+        let v2 = edited(&v1);
+        online.write(&v1).unwrap();
+        let stored = online.bytes_stored();
+        // As if very compressible chunks had just been written: no delta beats this.
+        for _ in 0..DELTA_FILTER_WINDOW {
+            online.delta_filter.record(1e9);
+        }
+
+        let r2 = online.write(&v2).unwrap();
+
+        assert!(online.delta_stored > 0, "a delta smaller than the zstd result must be kept");
+        assert!(online.bytes_stored() - stored < v2.len() / 2, "deltas must save space");
+        assert_restores(&online, &r2, &v2);
     }
 
     #[test]
