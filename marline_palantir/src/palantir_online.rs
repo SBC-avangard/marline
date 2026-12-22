@@ -1,29 +1,3 @@
-//! Online Palantir pipeline: deduplication and delta compression on write.
-//!
-//! Data is processed while the backup stream is being written.
-//!
-//! Every chunk goes through these steps once:
-//! 1. **Chunking.** FastCDC cuts the input into content-defined chunks and, in
-//!    the same scan, samples 12 raw features of each chunk.
-//! 2. **Fingerprint.** blake3 of the chunk. A fingerprint seen before means an
-//!    exact duplicate, and nothing new is stored.
-//! 3. **Base search.** The raw features are grouped into super-features (SFs):
-//!    hashes that usually stay equal when two chunks differ only a little. SF
-//!    tables are searched tier by tier, from the strictest tier (more features
-//!    per SF, only very similar chunks match) to the loosest one. The first
-//!    chunk found is the base.
-//! 4. **Delta.** The chunk is encoded as a difference from the base, and the
-//!    delta is compressed with zstd. It is kept if it beats what zstd alone
-//!    achieves on recent chunks (see `DeltaFilter`), or if it turns out smaller
-//!    than this very chunk compressed; otherwise the chunk is stored on its own.
-//! 5. **Write.** Only chunks stored on their own get their SFs indexed, so a
-//!    base is never a delta itself and any chunk is restored in at most one
-//!    delta step.
-//!
-//! Data arrives in versions (one backup run each). [`OnlineSBC::finish_version`]
-//! ends a version: each tier keeps SFs for a limited number of versions, and a
-//! chunk that shows up again as a duplicate renews its SFs.
-
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
