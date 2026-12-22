@@ -1,10 +1,14 @@
 use crate::GEAR;
 use crate::odess_hasher::IndexType::SuperFeatured;
 use crate::{SBCHash, SBCHasher};
-use rand;
+use marline_utils::splitmix64_coefficients;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-pub const SUPER_FEATURES_NUM: usize = 8;
+/// Number of components in the default Odess super-feature configuration.
+pub const SUPER_FEATURES_NUM: usize = 6;
+
+// Keeps coefficients compatible across independently created default hashers.
+const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Configuración para la generación de super características en el algoritmo Odess.
 ///
@@ -61,9 +65,9 @@ pub enum IndexType {
     /// # Ejemplo
     ///
     /// ```
-    /// use marline_sketcher::odess_hasher::{IndexType, SuperFeatureConfig};
+    /// use marline_sketcher::odess_hasher::{IndexType, SuperFeatureConfig, SUPER_FEATURES_NUM};
     ///
-    /// let config = SuperFeatureConfig::new(2, 6);
+    /// let config = SuperFeatureConfig::new(2, SUPER_FEATURES_NUM);
     /// let index_type = IndexType::SuperFeatured(config);
     /// ```
     SuperFeatured(SuperFeatureConfig),
@@ -78,6 +82,12 @@ pub enum IndexType {
 #[derive(Debug, Clone)]
 pub struct OdessHash {
     hash: Vec<u64>,
+}
+
+impl Default for OdessHash {
+    fn default() -> Self {
+        Self { hash: vec![0u64; SUPER_FEATURES_NUM] }
+    }
 }
 
 impl Hash for OdessHash {
@@ -100,37 +110,27 @@ impl SBCHash for OdessHash {
     }
 
     fn next_hash(&self) -> Self {
-        let mut odess_hash = self.clone();
-        if odess_hash.hash[0] < u64::MAX {
-            odess_hash.hash[0] += 1;
-        } else if odess_hash.hash[1] < u64::MAX {
-            odess_hash.hash[0] = 0;
-            odess_hash.hash[1] += 1;
-        } else if odess_hash.hash[2] < u64::MAX {
-            odess_hash.hash[0] = 0;
-            odess_hash.hash[1] = 0;
-            odess_hash.hash[2] += 1;
-        } else {
-            odess_hash.hash = vec![u64::MAX; SUPER_FEATURES_NUM]
+        let mut hash = self.hash.clone();
+        for component in hash.iter_mut() {
+            let (value, carry) = component.overflowing_add(1);
+            *component = value;
+            if !carry {
+                return Self { hash };
+            }
         }
-        odess_hash
+        Self { hash }
     }
 
     fn last_hash(&self) -> Self {
-        let mut odess_hash = self.clone();
-        if odess_hash.hash[0] > 0 {
-            odess_hash.hash[0] -= 1;
-        } else if odess_hash.hash[1] > 0 {
-            odess_hash.hash[0] = u64::MAX;
-            odess_hash.hash[1] -= 1;
-        } else if odess_hash.hash[2] > 0 {
-            odess_hash.hash[0] = u64::MAX;
-            odess_hash.hash[1] = u64::MAX;
-            odess_hash.hash[2] -= 1;
-        } else {
-            odess_hash.hash = vec![0u64; SUPER_FEATURES_NUM]
+        let mut hash = self.hash.clone();
+        for component in hash.iter_mut() {
+            let (value, borrow) = component.overflowing_sub(1);
+            *component = value;
+            if !borrow {
+                return Self { hash };
+            }
         }
-        odess_hash
+        Self { hash }
     }
 
     fn get_key_for_graph_clusterer(&self) -> u32 {
@@ -207,25 +207,59 @@ impl SBCHasher for OdessHasher {
 
 impl Default for OdessHasher {
     fn default() -> Self {
-        let config = SuperFeatureConfig::new(2, 6);
+        let config = SuperFeatureConfig::new(2, SUPER_FEATURES_NUM);
 
         Self::new(7, SuperFeatured(config))
     }
 }
 
 impl OdessHasher {
+    /// Creates a hasher with a fixed seed. See [Self::with_seed] for validation.
     pub fn new(sampling_rate: u64, index_type: IndexType) -> Self {
+        Self::with_seed(sampling_rate, index_type, DEFAULT_SEED)
+    }
+
+    /// Creates a hasher with reproducible coefficients derived from `seed`.
+    ///
+    /// The sampling rate specifies the number of zero bits required by the sampling mask.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sampling rate is 64 or greater, or the feature count is zero or overflows.
+    pub fn with_seed(sampling_rate: u64, index_type: IndexType, seed: u64) -> Self {
+        assert!(
+            sampling_rate < u64::BITS.into(),
+            "sampling_rate must be < 64, got {sampling_rate}"
+        );
         let features_num = match &index_type {
-            IndexType::SuperFeatured(sf_cfg) => sf_cfg.sf_num * sf_cfg.groups,
+            IndexType::SuperFeatured(sf_cfg) => {
+                sf_cfg.sf_num.checked_mul(sf_cfg.groups).expect("feature count overflow")
+            }
             IndexType::RawFeatured(rf_num) => *rf_num,
         };
-
-        let mut linear_coefficients = Vec::with_capacity(features_num);
-
-        for _ in 0..features_num {
-            linear_coefficients.push(rand::random::<u64>());
-        }
-
+        assert!(features_num > 0, "features_num must be > 0");
+        let linear_coefficients = splitmix64_coefficients(features_num, seed);
         OdessHasher { sampling_rate, linear_coefficients, index_type, features_num }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adjacent_hashes_propagate_carry_and_borrow() {
+        let before = OdessHash { hash: vec![u64::MAX, u64::MAX, 7, 9] };
+        let after = OdessHash { hash: vec![0, 0, 8, 9] };
+        assert_eq!(before.next_hash(), after);
+        assert_eq!(after.last_hash(), before);
+    }
+
+    #[test]
+    fn test_adjacent_hashes_wrap_at_both_ends() {
+        let min = OdessHash { hash: vec![0; 4] };
+        let max = OdessHash { hash: vec![u64::MAX; 4] };
+        assert_eq!(min.last_hash(), max);
+        assert_eq!(max.next_hash(), min);
     }
 }
