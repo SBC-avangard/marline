@@ -120,6 +120,10 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         self.metrics.set_metric(block_id, value);
     }
 
+    /// Finds a matching block and updates its lifetime metric.
+    ///
+    /// The block shares a super-feature with `features`, and `f` is applied to
+    /// its lifetime metric.
     pub fn get_with_upd_metric(
         &self,
         features: &[SuperFeature],
@@ -128,18 +132,96 @@ impl<H: ChunkHash + Send + Sync, const N: usize> SFTable<H, N> {
         let vals: [u32; N] =
             features.iter().map(SuperFeature::value).collect::<Vec<_>>().try_into().ok()?;
         let query = U32Sketch::new(vals);
-        let result = self.index.get(&query).unwrap_or(None)?;
-        let old = self.metrics.get_metric(&result).unwrap_or(0);
-        self.metrics.set_metric(&result, f(old));
+        let result = self.index.get(&query).ok()??;
+        if let Some(old) = self.metrics.get_metric(&result) {
+            self.metrics.set_metric(&result, f(old));
+        }
         Some(result)
     }
 
+    /// Ages every block's lifetime and drops the expired blocks.
+    ///
+    /// Applies `update_fn` to the lifetime metric of every block, then drops
+    /// the blocks for which `cleanup_fn` holds: their metric and their sketch,
+    /// so expired super-features no longer match. Returns the dropped blocks.
+    ///
+    /// If removing a sketch fails, the error is returned and the remaining
+    /// expired blocks may still match.
     pub fn update_and_clean(
         &self,
         mut update_fn: impl FnMut(Metric) -> Metric,
         cleanup_fn: impl Fn(Metric) -> bool,
-    ) -> Result<(), IndexError> {
-        self.metrics.update_and_clean(&mut |m| *m = update_fn(*m), &|m| cleanup_fn(m));
-        Ok(())
+    ) -> Result<Vec<BlockID<H>>, IndexError> {
+        let expired =
+            self.metrics.update_and_clean(&mut |m| *m = update_fn(*m), &|m| cleanup_fn(m));
+        for block_id in &expired {
+            self.index.remove(block_id)?;
+        }
+        Ok(expired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sfs(values: [u32; 2]) -> Vec<SuperFeature> {
+        values.iter().map(|&v| SuperFeature::new(0, v)).collect()
+    }
+
+    /// Ends a version with the usual lifetime policy and returns the expired blocks.
+    ///
+    /// Every lifetime counts down by one, and blocks that reach zero expire.
+    fn next_version(table: &SFTable<[u8; 32], 2>) -> Vec<BlockID<[u8; 32]>> {
+        table.update_and_clean(|m| m - 1, |m| m == 0).unwrap()
+    }
+
+    #[test]
+    fn test_update_and_clean_drops_expired_blocks_from_index() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let short = BlockID::new([1; 32]);
+        let long = BlockID::new([2; 32]);
+        table.insert(&short, &sfs([10, 11]), 1);
+        table.insert(&long, &sfs([20, 21]), 2);
+
+        let expired = next_version(&table);
+
+        assert!(expired == [short.clone()], "only the short-lived block expires");
+        assert!(table.nearest(&sfs([10, 11])).is_none(), "expired block must not match");
+        assert_eq!(table.get_key_metric(&short), None);
+        assert!(table.nearest(&sfs([20, 21])) == Some(long.clone()), "long-lived block must match");
+        assert_eq!(table.get_key_metric(&long), Some(1));
+
+        next_version(&table);
+
+        assert!(table.nearest(&sfs([20, 21])).is_none(), "expired block must not match");
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn test_update_and_clean_keeps_blocks_that_never_expire() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let block = BlockID::new([3; 32]);
+        table.insert(&block, &sfs([30, 31]), 0);
+
+        for _ in 0..10 {
+            table.update_and_clean(|_| 0, |_| false).unwrap();
+        }
+
+        assert!(table.nearest(&sfs([30, 31])) == Some(block), "eternal block must match");
+    }
+
+    #[test]
+    fn test_reinsert_restarts_lifetime() {
+        let table = SFTable::<[u8; 32], 2>::new(SearchConfig::default());
+        let block = BlockID::new([4; 32]);
+        table.insert(&block, &sfs([40, 41]), 2);
+        next_version(&table);
+
+        // A duplicate refreshes its super-features into the current version.
+        table.insert(&block, &sfs([40, 41]), 2);
+        next_version(&table);
+
+        assert!(table.nearest(&sfs([40, 41])) == Some(block), "refreshed block must match");
     }
 }

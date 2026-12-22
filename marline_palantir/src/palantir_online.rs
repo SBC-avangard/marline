@@ -1,24 +1,39 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+
+use chunkfs::ChunkHash;
+use marline_cdc::{collect_raw_features, FastCDC};
+use marline_index::heuristic_index::SearchConfig;
+use marline_utils::{KB, MB};
+
 use crate::encoder::Encoder;
 use crate::error::PalantirError;
 use crate::lifecycle_manager::LifecycleTierConfig;
 use crate::metadata_manager::MetadataManager;
-use crate::mock_rocksdb::{Entry, MockRocksDBMap};
-use crate::palantir_scrubber::get_entry;
+use crate::mock_rocksdb::Entry;
 use crate::sf_generator::SuperFeatureGenerator;
-use crate::types::{BlockID, TierConfig};
-use chunkfs::{ChunkHash, Database};
-use marline_cdc::{collect_raw_features, FastCDC};
-use marline_index::heuristic_index::SearchConfig;
-use marline_utils::{KB, MB};
-use std::collections::HashMap;
-use std::hash::Hash;
+use crate::types::{BlockID, SuperFeature, TierConfig};
 
-// Chunk sizes of the online pipeline. `CHUNK_MIN_SIZE` is also the start of the
-// feature-collection window inside each chunk.
+// Chunk sizes of the online pipeline. The chunker samples features only after
+// the first `CHUNK_MIN_SIZE` bytes of a chunk, so chunks no longer than that get
+// no features at all.
 const CHUNK_MIN_SIZE: usize = 512 * KB;
 const CHUNK_AVG_SIZE: usize = MB;
 const CHUNK_MAX_SIZE: usize = 2 * MB;
 
+/// zstd level for stored chunks and deltas.
+///
+/// `0` selects zstd's default level (currently 3).
+const ZSTD_LEVEL: i32 = 0;
+
+/// How many recent chunks [`DeltaFilter`] averages over.
+///
+/// Only chunks that were compressed on their own count: the filter compares a delta
+/// with their average compression ratio.
+const DELTA_FILTER_WINDOW: usize = 64;
+
+/// A backup target that deduplicates and delta-compresses data as it is written.
 pub trait OnlineSBC<
     S,
     H: Clone + Eq + Hash + Send + Sync + 'static + std::default::Default,
@@ -26,171 +41,392 @@ pub trait OnlineSBC<
     const N: usize,
 >
 {
-    fn write(&mut self, data: &[u8]) -> Result<(), PalantirError>;
+    /// Chunks `data` and stores every chunk in a single pass.
+    ///
+    /// Returns the recipe of `data`: the fingerprints of its chunks in order.
+    /// Reading them back with [`OnlineSBC::read_chunk`] and concatenating the
+    /// results restores `data`.
+    ///
+    /// # Errors
+    ///
+    /// [`PalantirError::Compression`] if zstd fails, [`PalantirError::CorruptStore`]
+    /// if the index points at a block the store cannot serve as a base. The
+    /// write is not atomic: the chunks before the failing one stay stored and
+    /// counted in [`OnlineSBC::bytes_stored`], but their recipe is lost.
+    /// Writing the same data again deduplicates against them.
+    fn write(&mut self, data: &[u8]) -> Result<Vec<H>, PalantirError>;
 
+    /// Restores the original bytes of the chunk with fingerprint `hash`.
+    ///
+    /// # Errors
+    ///
+    /// [`PalantirError::UnknownBlock`] if no chunk with this fingerprint was
+    /// written, [`PalantirError::CorruptStore`] if it is a delta without an
+    /// independent base, [`PalantirError::Compression`] if zstd fails.
+    fn read_chunk(&self, hash: &H) -> Result<Vec<u8>, PalantirError>;
+
+    /// Ends the current backup version.
+    ///
+    /// Every SF tier counts down the lifetime of its SFs; SFs whose lifetime runs out
+    /// stop matching, and chunks that no tier indexes any more leave the base cache.
+    /// Stored data is not touched: every chunk stays readable.
+    ///
+    /// # Errors
+    ///
+    /// [`PalantirError::Index`] if the SF index fails to drop an
+    /// expired block. Blocks it did drop stay dropped; the others may still match.
+    fn finish_version(&mut self) -> Result<(), PalantirError>;
+
+    /// Total bytes the store holds.
+    ///
+    /// Compressed independent blocks plus compressed deltas; duplicates add nothing.
     fn bytes_stored(&self) -> usize;
 }
 
+/// How a unique chunk is kept in the store.
+#[derive(Debug)]
+enum StoredBlock<H> {
+    /// The chunk on its own, compressed with zstd.
+    Independent(Vec<u8>),
+    /// A zstd-compressed delta from `base`.
+    ///
+    /// Restoring it needs the base's bytes; the base is always an `Independent` chunk.
+    Delta { base: H, delta: Vec<u8> },
+}
+
+/// A zstd-compressed delta that is not stored yet.
+#[derive(Debug)]
+struct EncodedDelta<H> {
+    base: H,
+    delta: Vec<u8>,
+}
+
+/// Decides whether a delta is worth storing.
+///
+/// A similar-looking base does not guarantee a small delta, and a delta only
+/// pays off if it takes less space than the chunk compressed on its own.
+/// Compressing every matched chunk with zstd just to compare would double the
+/// compression work, so the filter compares with an estimate instead: the
+/// average zstd ratio (`raw size / compressed size`) of the last
+/// [`DELTA_FILTER_WINDOW`] chunks compressed on their own. A delta is accepted when its
+/// own ratio (`raw chunk size / compressed delta size`) is higher. A delta that is not
+/// accepted gets a second chance against the chunk's real compressed size, which is
+/// needed at that point anyway.
+#[derive(Debug)]
+struct DeltaFilter {
+    ratios: VecDeque<f64>,
+    sum: f64,
+    window: usize,
+}
+
+impl DeltaFilter {
+    /// A filter over the last `window` ratios; `window` must be positive.
+    fn new(window: usize) -> Self {
+        debug_assert!(window > 0, "an empty window would never evict");
+        Self { ratios: VecDeque::with_capacity(window), sum: 0.0, window }
+    }
+
+    /// Adds the compression ratio of a chunk just compressed on its own.
+    ///
+    /// Drops the oldest ratio once the window is full. `sum` is kept so that
+    /// `threshold` is O(1).
+    fn record(&mut self, ratio: f64) {
+        if self.ratios.len() == self.window {
+            if let Some(old) = self.ratios.pop_front() {
+                self.sum -= old;
+            }
+        }
+        self.ratios.push_back(ratio);
+        self.sum += ratio;
+    }
+
+    /// Average ratio in the window; `1.0` (no compression) while it is empty.
+    fn threshold(&self) -> f64 {
+        if self.ratios.is_empty() {
+            1.0
+        } else {
+            self.sum / self.ratios.len() as f64
+        }
+    }
+
+    /// Whether a delta with compression ratio `delta_ratio` beats the average.
+    fn accepts(&self, delta_ratio: f64) -> bool {
+        delta_ratio > self.threshold()
+    }
+}
+
+/// Deduplicating, delta-compressing store that works on write.
+///
+/// See the module docs for the steps every chunk goes through.
 pub struct PalantirOnline<
     S,
     H: Clone + Eq + Hash + Send + Sync + 'static + std::default::Default,
     E: Encoder,
     const N: usize,
 > {
+    /// Turns the raw features of a chunk into super-features.
     sf_gen: S,
-    /// Multi-tier similarity index.
+    /// Fingerprint table and per-tier SF tables.
+    ///
+    /// The first finds exact duplicates, the second similar chunks.
     metadata_manager: MetadataManager<H, N>,
     /// Delta encoder.
     encoder: E,
-    /// False-positive threshold for delta encoding ratio.
-    fp_threshold: f64,
-    /// Compute super-features with a second scan over each chunk (baseline
-    /// two-pass mode) instead of reusing raw features collected during chunking.
+    /// Decides whether a delta is worth keeping.
+    delta_filter: DeltaFilter,
+    /// Recompute features with a second scan of each chunk.
+    ///
+    /// Otherwise the features sampled during chunking are used (see [`Self::set_naive`]).
     naive: bool,
-    /// Total chunks processed.
-    chunks_processed: u64,
+    /// Build an encoder manifest for each potential base when it is stored.
+    manifests: bool,
+    /// What is written: every unique chunk, on its own or as a delta.
+    store: HashMap<H, StoredBlock<H>>,
+    /// Raw bytes of every chunk that can serve as a base.
+    ///
+    /// A chunk is here while some SF tier still indexes it, with its encoder manifest
+    /// if manifests are on. Deltas are encoded against these bytes. A chunk leaves once
+    /// its SFs expired in every tier; with a tier that never expires, the cache keeps
+    /// every base.
+    bases: HashMap<H, Entry>,
+    /// Total size of everything in `store`.
+    stored_bytes: usize,
     /// Count of chunks stored as deltas.
     delta_stored: u64,
-    /// Tracks chunk hash → base hash for stored deltas (chain rebuild).
-    delta_bases: HashMap<H, H>,
-    manifest_base: MockRocksDBMap,
-    target_map: HashMap<H, Vec<u8>>,
 }
 
-#[allow(unused_variables)]
 impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> OnlineSBC<S, [u8; 32], E, N>
     for PalantirOnline<S, [u8; 32], E, N>
 {
-    fn write(&mut self, data: &[u8]) -> Result<(), PalantirError> {
-        let chunker = FastCDC::new(data, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE);
+    fn write(&mut self, data: &[u8]) -> Result<Vec<[u8; 32]>, PalantirError> {
+        let mut recipe = Vec::new();
+        for (chunk, in_pass_features) in
+            FastCDC::new(data, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE)
+        {
+            let bytes = &data[chunk.offset..chunk.offset + chunk.length];
+            recipe.push(self.process_chunk(bytes, &in_pass_features)?);
+        }
+        Ok(recipe)
+    }
 
-        for (chunk, sf_raw) in chunker {
-            let chunk_data = &data[chunk.offset..chunk.offset + chunk.length].to_vec();
-            let mut hasher = blake3::Hasher::new();
-            //println!("size: {}, SF{:?}", chunk_data.len(), sf_raw);
-            hasher.update(chunk_data);
-            let hash = hasher.finalize();
-            let hash = hash.as_bytes();
-            // let super_features = self.sf_gen.generate(&Chunk::new(chunk_data.clone()));
-
-            match self.metadata_manager.lookup_fingerprint(hash) {
-                Some(_) => {}
-                None => {
-                    let super_features = if self.naive {
-                        // Baseline: recompute features with a second scan
-                        // over the chunk data instead of reusing the
-                        // in-pass features.
-                        let sf = collect_raw_features(chunk_data, CHUNK_MIN_SIZE);
-                        debug_assert!(sf == sf_raw, "two-pass features must equal in-pass");
-                        self.sf_gen.generate_from_raw(&sf)
-                    } else {
-                        self.sf_gen.generate_from_raw(&sf_raw)
-                    };
-
-                    match self.metadata_manager.lookup_super_features(&super_features) {
-                        Some((base_hash, _)) => {
-                            let entry = get_entry(
-                                &mut self.manifest_base,
-                                &self.delta_bases,
-                                base_hash.hash(),
-                            );
-
-                            let data = entry.get_data().to_vec();
-
-                            match entry.get_manifest() {
-                                Some(manifest) => {
-                                    let delta = self.encoder.encode_with_manifest(
-                                        chunk_data,
-                                        entry.get_data(),
-                                        manifest,
-                                    );
-                                    let delta_compressed =
-                                        zstd::encode_all(delta.as_slice(), 0).unwrap();
-                                    let simple_compressed =
-                                        zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                                    let ratio = delta_compressed.len() as f64
-                                        / simple_compressed.len() as f64;
-                                    if ratio < self.fp_threshold {
-                                        let _ = self.target_map.insert(*hash, delta_compressed);
-                                        self.delta_bases.insert(*hash, *base_hash.hash());
-                                        self.delta_stored += 1;
-                                    } else {
-                                        self.target_map.insert(*hash, chunk_data.clone());
-                                        let _ = &mut self
-                                            .manifest_base
-                                            .insert(*hash, Entry::from(chunk_data.clone()));
-                                    }
-                                }
-                                None => {
-                                    /*
-                                    let fp_table = self.encoder.generate_fp_table(&data);
-                                    let _ = self.manifest_base.insert(*hash, Entry::new(fp_table.clone(), chunk_data.clone()));
-
-                                    let delta = self
-                                        .encoder
-                                        .encode_with_manifest(chunk_data, &data, &fp_table.unwrap());
-                                        */
-
-                                    //let delta = self.encoder.encode(chunk_data, &data);
-
-                                    //let delta_compressed =
-                                    //   zstd::encode_all(delta.as_slice(), 0).unwrap();
-
-                                    // let delta_compressed = zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                                    let delta_compressed = data;
-
-                                    let _ = self.target_map.insert(*hash, delta_compressed);
-                                    self.delta_bases.insert(*hash, *base_hash.hash());
-                                    self.delta_stored += 1;
-                                }
-                            }
-                        }
-                        None => {
-                            // let fp_table = E::generate_fp_table(&chunk.as_bytes());
-                            let fp_table = None;
-                            // let chunk_data = zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                            self.target_map.insert(*hash, chunk_data.clone());
-                            let _ = &self
-                                .manifest_base
-                                .insert(*hash, Entry::new(fp_table, chunk_data.clone()));
-                        }
+    fn read_chunk(&self, hash: &[u8; 32]) -> Result<Vec<u8>, PalantirError> {
+        match self.store.get(hash) {
+            Some(StoredBlock::Independent(compressed)) => decompress(compressed),
+            Some(StoredBlock::Delta { base, delta }) => {
+                // Prefer the raw cache; a base that expired from every tier
+                // is only in the store.
+                let base_data = match (self.bases.get(base), self.store.get(base)) {
+                    (Some(entry), _) => Cow::Borrowed(entry.get_data().as_slice()),
+                    (None, Some(StoredBlock::Independent(compressed))) => {
+                        Cow::Owned(decompress(compressed)?)
                     }
-
-                    self.metadata_manager.add_block(*hash, &super_features, BlockID::new(*hash));
-                }
+                    _ => {
+                        return Err(PalantirError::CorruptStore(format!(
+                            "base {} of delta {} is not an independent block",
+                            hex(base),
+                            hex(hash)
+                        )))
+                    }
+                };
+                Ok(self.encoder.decode(&base_data, &decompress(delta)?))
             }
-            self.chunks_processed += 1;
+            None => Err(PalantirError::UnknownBlock(hex(hash))),
+        }
+    }
+
+    fn finish_version(&mut self) -> Result<(), PalantirError> {
+        let expired = self.metadata_manager.expire_version().map_err(PalantirError::Index)?;
+        for block in &expired {
+            self.bases.remove(block.hash());
         }
         Ok(())
     }
+
     fn bytes_stored(&self) -> usize {
-        let mut size = 0usize;
-        for val in self.target_map.values() {
-            size += val.len()
+        self.stored_bytes
+    }
+}
+
+impl<S: SuperFeatureGenerator, E: Encoder, const N: usize> PalantirOnline<S, [u8; 32], E, N> {
+    /// Runs one chunk through the pipeline and returns its fingerprint.
+    ///
+    /// Hashing → deduplication → delta or independent storage → metadata update.
+    fn process_chunk(
+        &mut self,
+        bytes: &[u8],
+        in_pass_features: &[u32; 12],
+    ) -> Result<[u8; 32], PalantirError> {
+        let hash = *blake3::hash(bytes).as_bytes();
+        if self.metadata_manager.lookup_fingerprint(&hash).is_some() {
+            self.refresh_duplicate(hash, bytes, in_pass_features);
+        } else {
+            let sfs = self.super_features(bytes, in_pass_features);
+            self.store_unique(hash, bytes, sfs)?;
         }
-        size
+        Ok(hash)
+    }
+
+    /// Renews the SFs of a duplicate chunk.
+    ///
+    /// A duplicate shows that its chunk is still in use, so the chunk's SFs get a fresh
+    /// lifetime in every tier. If they had already expired everywhere, the chunk is
+    /// indexed and cached again from the duplicate's bytes. Duplicates of delta chunks,
+    /// and of chunks without SFs, have no SFs to renew.
+    fn refresh_duplicate(&mut self, hash: [u8; 32], bytes: &[u8], in_pass: &[u32; 12]) {
+        if !matches!(self.store.get(&hash), Some(StoredBlock::Independent(_))) {
+            return;
+        }
+        let Some(sfs) = self.super_features(bytes, in_pass) else {
+            return;
+        };
+        if !self.bases.contains_key(&hash) {
+            self.cache_base(hash, bytes);
+        }
+        self.metadata_manager.index_super_features(&BlockID::new(hash), &sfs);
+    }
+
+    /// Super-features of a chunk, or `None` if it has no feature samples.
+    ///
+    /// The chunker samples only after the first `CHUNK_MIN_SIZE` bytes, so a chunk no
+    /// longer than that has all 12 features at `u32::MAX`; giving such chunks SFs would
+    /// make all of them match each other.
+    fn super_features(&self, bytes: &[u8], in_pass: &[u32; 12]) -> Option<Vec<SuperFeature>> {
+        let raw = if self.naive {
+            // Baseline: recompute features with a second scan over the chunk.
+            let raw = collect_raw_features(bytes, CHUNK_MIN_SIZE);
+            debug_assert!(raw == *in_pass, "two-pass features must equal in-pass");
+            raw
+        } else {
+            *in_pass
+        };
+        if raw.iter().all(|&f| f == u32::MAX) {
+            return None;
+        }
+        Some(self.sf_gen.generate_from_raw(&raw))
+    }
+
+    /// Stores a new chunk as a delta or on its own, whichever is expected to be smaller.
+    ///
+    /// A delta accepted by [`DeltaFilter`] is stored without compressing the chunk
+    /// itself. Otherwise the chunk is compressed and the smaller result wins.
+    fn store_unique(
+        &mut self,
+        hash: [u8; 32],
+        bytes: &[u8],
+        sfs: Option<Vec<SuperFeature>>,
+    ) -> Result<(), PalantirError> {
+        let candidate = match &sfs {
+            Some(sfs) => self.encode_delta(bytes, sfs)?,
+            None => None,
+        };
+        if let Some(EncodedDelta { base, delta }) = candidate {
+            if self.delta_filter.accepts(bytes.len() as f64 / delta.len() as f64) {
+                self.store_delta(hash, base, delta);
+                return Ok(());
+            }
+            let compressed = self.compress_chunk(bytes)?;
+            if delta.len() < compressed.len() {
+                self.store_delta(hash, base, delta);
+            } else {
+                self.store_independent(hash, bytes, compressed, sfs);
+            }
+        } else {
+            let compressed = self.compress_chunk(bytes)?;
+            self.store_independent(hash, bytes, compressed, sfs);
+        }
+        Ok(())
+    }
+
+    /// Encodes the chunk against a similar one, if there is any.
+    ///
+    /// Looks for the base tier by tier, strictest first. Returns the base and the
+    /// zstd-compressed delta.
+    fn encode_delta(
+        &self,
+        bytes: &[u8],
+        sfs: &[SuperFeature],
+    ) -> Result<Option<EncodedDelta<[u8; 32]>>, PalantirError> {
+        let Some((base_id, _tier)) = self.metadata_manager.lookup_super_features(sfs) else {
+            return Ok(None);
+        };
+        let base = *base_id.hash();
+        // Only chunks stored on their own are indexed, and all of them are
+        // cached, so a miss here means the state is inconsistent.
+        let entry = self.bases.get(&base).ok_or_else(|| {
+            PalantirError::CorruptStore(format!("indexed base {} is not cached", hex(&base)))
+        })?;
+        let delta = match entry.get_manifest() {
+            Some(manifest) => self.encoder.encode_with_manifest(bytes, entry.get_data(), manifest),
+            None => self.encoder.encode(bytes, entry.get_data()),
+        };
+        Ok(Some(EncodedDelta { base, delta: compress(&delta)? }))
+    }
+
+    /// Compresses a chunk and records its ratio for [`DeltaFilter`].
+    fn compress_chunk(&mut self, bytes: &[u8]) -> Result<Vec<u8>, PalantirError> {
+        let compressed = compress(bytes)?;
+        self.delta_filter.record(bytes.len() as f64 / compressed.len() as f64);
+        Ok(compressed)
+    }
+
+    /// Stores a chunk as a compressed delta from `base`.
+    fn store_delta(&mut self, hash: [u8; 32], base: [u8; 32], delta: Vec<u8>) {
+        self.stored_bytes += delta.len();
+        self.store.insert(hash, StoredBlock::Delta { base, delta });
+        self.metadata_manager.add_fingerprint(hash, BlockID::new(hash));
+        self.delta_stored += 1;
+    }
+
+    /// Stores an already compressed chunk on its own.
+    ///
+    /// A chunk with SFs can later serve as a base, so its SFs are indexed and its raw
+    /// bytes cached.
+    fn store_independent(
+        &mut self,
+        hash: [u8; 32],
+        bytes: &[u8],
+        compressed: Vec<u8>,
+        sfs: Option<Vec<SuperFeature>>,
+    ) {
+        self.stored_bytes += compressed.len();
+        self.store.insert(hash, StoredBlock::Independent(compressed));
+
+        match sfs {
+            Some(sfs) => {
+                self.cache_base(hash, bytes);
+                self.metadata_manager.add_block(hash, &sfs, BlockID::new(hash));
+            }
+            None => self.metadata_manager.add_fingerprint(hash, BlockID::new(hash)),
+        }
+    }
+
+    /// Caches the raw bytes of a base.
+    ///
+    /// Stores a copy, with its manifest if manifests are on.
+    fn cache_base(&mut self, hash: [u8; 32], bytes: &[u8]) {
+        let manifest = if self.manifests { self.encoder.generate_fp_table(bytes) } else { None };
+        self.bases.insert(hash, Entry::new(manifest, bytes.to_vec()));
     }
 }
 
 impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, const N: usize>
     PalantirOnline<S, H, E, N>
 {
-    /// Creates a new `PalantirScrubber`.
+    /// Creates a new `PalantirOnline`.
     ///
     /// # Arguments
     /// * `sf_gen` — The super-feature generator.
     /// * `encoder` — The delta encoder.
-    /// * `tier_config` — Tier configuration (super-feature sizes per tier).
-    /// * `lifecycle_configs` — Per-tier lifecycle policies.
+    /// * `tier_config` — How many raw features each tier groups into one SF.
+    /// * `lifecycle_configs` — For how many versions each tier keeps SFs.
+    /// * `search_config` — Search settings of the SF tables.
     ///
     /// # Defaults
     ///
-    /// | Field | Value |
-    /// |-------|-------|
-    /// | `fp_threshold` | `0.9` — false-positive ratio cap |
-    /// | `chunks_processed` | `0` |
-    /// | `delta_stored` | `0` | number of stored chunks by delta
-    /// | `delta_bases` | empty hashmap | remember of chunk is delta of other chunk
+    /// | Setting | Value |
+    /// |---------|-------|
+    /// | manifests | off ([`Self::set_manifests`]) |
+    /// | naive two-pass features | off ([`Self::set_naive`]) |
     pub fn new(
         sf_gen: S,
         encoder: E,
@@ -202,23 +438,471 @@ impl<S, H: ChunkHash + Clone + Eq + Hash + Send + Sync + 'static, E: Encoder, co
             sf_gen,
             metadata_manager: MetadataManager::new(tier_config, lifecycle_configs, &search_config),
             encoder,
-            fp_threshold: 0.9,
+            delta_filter: DeltaFilter::new(DELTA_FILTER_WINDOW),
             naive: false,
-            chunks_processed: 0,
+            manifests: false,
+            store: HashMap::new(),
+            bases: HashMap::new(),
+            stored_bytes: 0,
             delta_stored: 0,
-            delta_bases: HashMap::new(),
-            manifest_base: MockRocksDBMap::new(),
-            target_map: HashMap::new(),
         }
     }
 
-    /// Switches between the optimized single-pass and baseline two-pass
-    /// super-feature computation.
+    /// Turns the baseline two-scan feature mode on or off.
     ///
-    /// When `true`, super-features for each chunk are computed with a second
-    /// full scan of the chunk data (`generate`); when `false` (default), raw
-    /// features collected during chunking are reused (`generate_from_raw`).
+    /// With `true`, the raw features of each chunk are recomputed from its bytes instead
+    /// of using the ones the chunker sampled in the same scan that found the chunk. The
+    /// result is identical, only slower: this mode exists to measure what the single
+    /// scan saves. Off by default.
     pub fn set_naive(&mut self, naive: bool) {
         self.naive = naive;
+    }
+
+    /// Turns encoder manifests on or off for blocks stored from now on.
+    ///
+    /// A manifest is the encoder's index of a base (for gdelta, word hash →
+    /// offset), built once when the base is stored and reused by every delta
+    /// against it. Without one the encoder rebuilds the index on each encode.
+    /// A manifest costs one extra scan per base and memory: 20–40× the base
+    /// size for gdelta. Encoders without manifest support ignore this setting.
+    /// Off by default.
+    pub fn set_manifests(&mut self, manifests: bool) {
+        self.manifests = manifests;
+    }
+}
+
+fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn compress(data: &[u8]) -> Result<Vec<u8>, PalantirError> {
+    zstd::bulk::compress(data, ZSTD_LEVEL).map_err(PalantirError::Compression)
+}
+
+fn decompress(data: &[u8]) -> Result<Vec<u8>, PalantirError> {
+    zstd::decode_all(data).map_err(PalantirError::Compression)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::GdeltaEncoder;
+    use crate::lifecycle_manager::LifecycleManager;
+    use crate::sf_generator::PalantirHasher;
+    use marline_index::index::metrics::Metric;
+    use std::cell::Cell;
+
+    const TIERS: [u32; 3] = [4, 3, 2];
+
+    fn online() -> PalantirOnline<PalantirHasher, [u8; 32], GdeltaEncoder, 3> {
+        PalantirOnline::new(
+            PalantirHasher::new(7, TIERS.to_vec()),
+            GdeltaEncoder,
+            TierConfig::new(TIERS),
+            LifecycleManager::<3>::default_configs(),
+            SearchConfig::default(),
+        )
+    }
+
+    /// A tier that keeps a block for `versions` versions.
+    ///
+    /// A duplicate refreshes the lifetime.
+    fn lifetime(versions: Metric) -> LifecycleTierConfig {
+        LifecycleTierConfig::new(versions, |x| x, |x| x - 1, |x| x == 0)
+    }
+
+    /// A tier that never drops a block.
+    fn eternal() -> LifecycleTierConfig {
+        LifecycleTierConfig::new(0, |_| 0, |_| 0, |_| false)
+    }
+
+    fn online_with_tiers(
+        configs: [LifecycleTierConfig; 3],
+    ) -> PalantirOnline<PalantirHasher, [u8; 32], GdeltaEncoder, 3> {
+        PalantirOnline::new(
+            PalantirHasher::new(7, TIERS.to_vec()),
+            GdeltaEncoder,
+            TierConfig::new(TIERS),
+            configs,
+            SearchConfig::default(),
+        )
+    }
+
+    /// Every tier, Tier-1 included, keeps a block for `versions` versions.
+    fn online_with_lifetime(
+        versions: Metric,
+    ) -> PalantirOnline<PalantirHasher, [u8; 32], GdeltaEncoder, 3> {
+        online_with_tiers(std::array::from_fn(|_| lifetime(versions)))
+    }
+
+    /// Encoder whose "deltas" are incompressible noise.
+    ///
+    /// Each delta is as long as the new chunk, so every match fails the delta filter.
+    /// Counts its calls.
+    #[derive(Default)]
+    struct NoiseEncoder {
+        calls: Cell<usize>,
+    }
+
+    impl Encoder for NoiseEncoder {
+        fn encode(&self, new_chunk: &[u8], _base_chunk: &[u8]) -> Vec<u8> {
+            self.calls.set(self.calls.get() + 1);
+            random_bytes(new_chunk.len(), 0xBAD_5EED)
+        }
+
+        // No delta survives the filter, so nothing is ever decoded; the tests
+        // check that no delta was stored.
+        fn decode(&self, _base_chunk: &[u8], _delta: &[u8]) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn name(&self) -> &'static str {
+            "noise"
+        }
+    }
+
+    /// Deterministic incompressible noise (xorshift64).
+    ///
+    /// Two seeds share no content, so the only similarity in a test is the one it
+    /// builds on purpose.
+    fn random_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// `base` with one byte flipped every 256 KiB.
+    ///
+    /// Similar to `base`, but no chunk of it past the first edit is an exact duplicate.
+    fn edited(base: &[u8]) -> Vec<u8> {
+        let mut data = base.to_vec();
+        for i in (100..data.len()).step_by(256 * KB) {
+            data[i] ^= 0xFF;
+        }
+        data
+    }
+
+    /// Random text over 16 letters.
+    ///
+    /// zstd compresses it about 2×, so a noise delta (ratio about 1) cannot beat the
+    /// lossless average.
+    fn compressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        random_bytes(len, seed).into_iter().map(|b| b'a' + (b & 0x0F)).collect()
+    }
+
+    /// Checks that the chunks of `recipe` read back as `data`.
+    ///
+    /// Compares chunk by chunk and names the offset of the first chunk that differs.
+    fn assert_restores<E: Encoder>(
+        online: &PalantirOnline<PalantirHasher, [u8; 32], E, 3>,
+        recipe: &[[u8; 32]],
+        data: &[u8],
+    ) {
+        let mut offset = 0;
+        for hash in recipe {
+            let chunk = online.read_chunk(hash).unwrap();
+            assert!(data[offset..].starts_with(&chunk), "chunk at offset {offset} differs");
+            offset += chunk.len();
+        }
+        assert_eq!(offset, data.len());
+    }
+
+    /// Writes two similar versions and checks both restore byte for byte.
+    fn check_round_trip(naive: bool, manifests: bool) {
+        let mut online = online();
+        online.set_naive(naive);
+        online.set_manifests(manifests);
+        let v1 = random_bytes(4 * MB, 0x9E37_79B9_7F4A_7C15);
+        let v2 = edited(&v1);
+
+        let r1 = online.write(&v1).unwrap();
+        online.finish_version().unwrap();
+        let r2 = online.write(&v2).unwrap();
+        online.finish_version().unwrap();
+
+        assert!(online.delta_stored > 0, "similar version must produce deltas");
+        assert_restores(&online, &r1, &v1);
+        assert_restores(&online, &r2, &v2);
+        assert!(online.bytes_stored() < v1.len() + v2.len() / 2, "deltas must save space");
+    }
+
+    #[test]
+    fn test_round_trip_single_pass() {
+        check_round_trip(false, false);
+    }
+
+    #[test]
+    fn test_round_trip_naive_two_pass() {
+        check_round_trip(true, false);
+    }
+
+    #[test]
+    fn test_round_trip_with_manifests() {
+        check_round_trip(false, true);
+    }
+
+    #[test]
+    fn test_duplicates_store_nothing() {
+        let mut online = online();
+        let data = random_bytes(3 * MB, 7);
+        let r1 = online.write(&data).unwrap();
+        let stored = online.bytes_stored();
+        let r2 = online.write(&data).unwrap();
+
+        assert!(r1 == r2, "same data must give the same recipe");
+        assert_eq!(online.bytes_stored(), stored);
+        assert_eq!(online.delta_stored, 0);
+    }
+
+    #[test]
+    fn test_delta_base_is_always_independent() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 11);
+        let v2 = edited(&v1);
+        let v3 = edited(&v2);
+        for v in [&v1, &v2, &v3] {
+            online.write(v).unwrap();
+            online.finish_version().unwrap();
+        }
+
+        assert!(online.delta_stored > 0, "similar versions must produce deltas");
+        for block in online.store.values() {
+            if let StoredBlock::Delta { base, .. } = block {
+                assert!(
+                    matches!(online.store.get(base), Some(StoredBlock::Independent(_))),
+                    "delta base must be an independent block"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_short_chunks_are_never_matched() {
+        let mut online = online();
+        // Both writes fit in a single chunk below the feature window.
+        let a = random_bytes(100 * KB, 1);
+        let mut b = a.clone();
+        b[0] ^= 1;
+        let ra = online.write(&a).unwrap();
+        let rb = online.write(&b).unwrap();
+
+        assert_eq!(online.delta_stored, 0);
+        assert!(online.bases.is_empty(), "short chunks cannot be bases");
+        assert_restores(&online, &ra, &a);
+        assert_restores(&online, &rb, &b);
+    }
+
+    #[test]
+    fn test_read_unknown_chunk_fails() {
+        let online = online();
+        assert!(matches!(online.read_chunk(&[0; 32]), Err(PalantirError::UnknownBlock(_))));
+    }
+
+    #[test]
+    fn test_read_delta_with_missing_base_is_corruption() {
+        let mut online = online();
+        let delta = compress(b"x").unwrap();
+        online.store.insert([1; 32], StoredBlock::Delta { base: [2; 32], delta });
+
+        assert!(matches!(online.read_chunk(&[1; 32]), Err(PalantirError::CorruptStore(_))));
+    }
+
+    #[test]
+    fn test_indexed_base_missing_from_cache_is_corruption() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 31);
+        online.write(&v1).unwrap();
+        // The SF index still points at v1's chunks, but their bytes are gone.
+        online.bases.clear();
+
+        let result = online.write(&edited(&v1));
+
+        assert!(matches!(result, Err(PalantirError::CorruptStore(_))), "got {result:?}");
+    }
+
+    #[test]
+    fn test_delta_smaller_than_compressed_chunk_is_kept() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 34);
+        let v2 = edited(&v1);
+        online.write(&v1).unwrap();
+        let stored = online.bytes_stored();
+        // As if very compressible chunks had just been written: no delta beats this.
+        for _ in 0..DELTA_FILTER_WINDOW {
+            online.delta_filter.record(1e9);
+        }
+
+        let r2 = online.write(&v2).unwrap();
+
+        assert!(online.delta_stored > 0, "a delta smaller than the zstd result must be kept");
+        assert!(online.bytes_stored() - stored < v2.len() / 2, "deltas must save space");
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_read_of_damaged_block_is_compression_error() {
+        let mut online = online();
+        online.store.insert([3; 32], StoredBlock::Independent(b"not a zstd frame".to_vec()));
+
+        assert!(matches!(online.read_chunk(&[3; 32]), Err(PalantirError::Compression(_))));
+    }
+
+    #[test]
+    fn test_duplicate_of_delta_does_not_become_base() {
+        let mut online = online();
+        let v1 = random_bytes(4 * MB, 32);
+        let v2 = edited(&v1);
+        online.write(&v1).unwrap();
+        online.write(&v2).unwrap();
+        assert!(online.delta_stored > 0, "version 2 must produce deltas");
+
+        let r2 = online.write(&v2).unwrap(); // only duplicates, some of them deltas
+
+        for hash in &r2 {
+            if matches!(online.store.get(hash), Some(StoredBlock::Delta { .. })) {
+                assert!(!online.bases.contains_key(hash), "a delta must never be cached as a base");
+            }
+        }
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_duplicate_keeps_base_alive() {
+        let mut online = online_with_lifetime(2);
+        let v1 = random_bytes(4 * MB, 21);
+        online.write(&v1).unwrap();
+        online.finish_version().unwrap(); // lifetime 2 → 1
+        online.write(&v1).unwrap(); // duplicates refresh it: → 2
+        online.finish_version().unwrap(); // → 1, still alive
+
+        assert!(!online.bases.is_empty(), "refreshed bases must stay cached");
+        let v2 = edited(&v1);
+        let r2 = online.write(&v2).unwrap();
+
+        assert!(online.delta_stored > 0, "refreshed base must still match");
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_base_outlives_its_lower_tiers() {
+        // Tier-3 lives 3 versions, Tier-1 forever.
+        let mut online = online_with_tiers([eternal(), lifetime(6), lifetime(3)]);
+        let v1 = random_bytes(4 * MB, 27);
+        online.write(&v1).unwrap();
+        for _ in 0..3 {
+            online.finish_version().unwrap();
+        }
+
+        assert!(!online.bases.is_empty(), "Tier-1 still holds the bases");
+        let v2 = edited(&v1);
+        let r2 = online.write(&v2).unwrap();
+
+        assert!(online.delta_stored > 0, "Tier-1 must still match");
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_expired_base_is_not_matched() {
+        let mut online = online_with_lifetime(2);
+        let v1 = random_bytes(4 * MB, 22);
+        let r1 = online.write(&v1).unwrap();
+        online.finish_version().unwrap(); // v1: 2 → 1
+        online.write(&random_bytes(4 * MB, 23)).unwrap();
+        online.finish_version().unwrap(); // v1: 1 → 0, expired
+
+        assert!(r1.iter().all(|h| !online.bases.contains_key(h)), "expired bases must leave");
+        let v2 = edited(&v1);
+        let r2 = online.write(&v2).unwrap();
+
+        assert_eq!(online.delta_stored, 0);
+        assert_restores(&online, &r1, &v1);
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_delta_restores_after_its_base_expired() {
+        let mut online = online_with_lifetime(1);
+        let v1 = random_bytes(4 * MB, 24);
+        online.write(&v1).unwrap();
+        let v2 = edited(&v1);
+        let r2 = online.write(&v2).unwrap();
+        online.finish_version().unwrap(); // every base expires
+
+        assert!(online.delta_stored > 0, "similar version must produce deltas");
+        assert!(online.bases.is_empty(), "expired bases must leave the cache");
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_duplicate_of_expired_base_is_indexed_again() {
+        let mut online = online_with_lifetime(1);
+        let v1 = random_bytes(4 * MB, 25);
+        online.write(&v1).unwrap();
+        online.finish_version().unwrap(); // every base expires
+        online.write(&v1).unwrap(); // duplicates bring them back
+
+        assert!(!online.bases.is_empty(), "duplicates must cache their bases again");
+        let v2 = edited(&v1);
+        let r2 = online.write(&v2).unwrap();
+
+        assert!(online.delta_stored > 0, "re-indexed base must match");
+        assert_restores(&online, &r2, &v2);
+    }
+
+    #[test]
+    fn test_rejected_delta_is_stored_independently() {
+        let mut online = PalantirOnline::new(
+            PalantirHasher::new(7, TIERS.to_vec()),
+            NoiseEncoder::default(),
+            TierConfig::new(TIERS),
+            LifecycleManager::<3>::default_configs(),
+            SearchConfig::default(),
+        );
+        let v1 = compressible_bytes(4 * MB, 26);
+        let v2 = edited(&v1);
+        let r1 = online.write(&v1).unwrap();
+        online.finish_version().unwrap();
+        let r2 = online.write(&v2).unwrap();
+
+        assert!(online.encoder.calls.get() > 0, "version 2 must match bases of version 1");
+        assert_eq!(online.delta_stored, 0);
+        assert!(
+            online.store.values().all(|b| matches!(b, StoredBlock::Independent(_))),
+            "rejected deltas must be stored as independent blocks"
+        );
+        // Same checks as `assert_restores`, plus base membership, reading every
+        // chunk only once.
+        for (recipe, data) in [(&r1, &v1), (&r2, &v2)] {
+            let mut offset = 0;
+            for hash in recipe {
+                let chunk = online.read_chunk(hash).unwrap();
+                assert!(data[offset..].starts_with(&chunk), "chunk at offset {offset} differs");
+                if chunk.len() > CHUNK_MIN_SIZE {
+                    assert!(online.bases.contains_key(hash), "rejected chunk must become a base");
+                }
+                offset += chunk.len();
+            }
+            assert_eq!(offset, data.len());
+        }
+    }
+
+    #[test]
+    fn test_delta_filter_averages_recent_ratios() {
+        let mut filter = DeltaFilter::new(2);
+        assert_eq!(filter.threshold(), 1.0);
+        assert!(!filter.accepts(1.0), "a delta must beat raw storage");
+
+        filter.record(2.0);
+        filter.record(4.0);
+        assert_eq!(filter.threshold(), 3.0);
+        filter.record(6.0);
+        assert_eq!(filter.threshold(), 5.0);
+        assert!(filter.accepts(5.5));
+        assert!(!filter.accepts(5.0));
     }
 }

@@ -1,3 +1,4 @@
+use marline_index::index::IndexError;
 use thiserror::Error;
 
 /// Errors that can occur in the Palantir pipeline.
@@ -14,4 +15,22 @@ pub enum PalantirError {
     /// A metadata operation failed.
     #[error("metadata error: {0}")]
     MetadataError(String),
+
+    /// An operation on the super-feature index failed.
+    #[error("super-feature index failed")]
+    Index(#[source] IndexError),
+
+    /// Lossless (de)compression of a stored block failed.
+    #[error("compression failed")]
+    Compression(#[source] std::io::Error),
+
+    /// The store holds no block under the requested fingerprint.
+    #[error("no stored block with fingerprint {0}")]
+    UnknownBlock(String),
+
+    /// The store contradicts itself.
+    ///
+    /// For example, a delta whose base is not an independent block.
+    #[error("corrupt store: {0}")]
+    CorruptStore(String),
 }

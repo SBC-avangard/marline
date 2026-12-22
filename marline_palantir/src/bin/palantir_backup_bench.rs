@@ -89,6 +89,7 @@ fn main() {
 
                 let start = Instant::now();
                 online.write(&data).unwrap();
+                online.finish_version().unwrap();
                 let elapsed = start.elapsed();
 
                 let stored = online.bytes_stored();
